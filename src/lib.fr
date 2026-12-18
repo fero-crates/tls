@@ -1,6 +1,5 @@
-//! Async TLS clients and servers (TLS 1.3, RFC 8446, and 1.2, RFC 5246),
-//! written in fero as Go's `crypto/tls`, with the API of Rust's
-//! `native-tls` crate over [`AsyncRead`] and [`AsyncWrite`].
+//! Async TLS clients and servers (TLS 1.3, RFC 8446, and TLS 1.2, RFC 5246)
+//! over [`AsyncRead`] and [`AsyncWrite`].
 //!
 //! A [`TlsConnector`](crate::TlsConnector) wraps a connected async stream
 //! in a [`TlsStream`](crate::TlsStream), which implements `AsyncRead` and
@@ -11,7 +10,11 @@
 //! # Examples
 //!
 //! ```no_run
-//! use std::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream};
+//! use std::{
+//!     io::{AsyncReadExt, AsyncWriteExt},
+//!     net::TcpStream,
+//! };
+//!
 //! use tls::TlsConnector;
 //!
 //! async fn fetch() -> std::io::Result<Vec<u8>> {
@@ -26,46 +29,55 @@
 //! }
 //! ```
 //!
-//! The server's certificate is verified as `crypto::x509` does (the
-//! system's roots: on macOS and Windows the platform's verifier), for the
-//! domain given to `connect`; the builder adds roots, turns off the
-//! system's, or (danger_*) skips the checks. Cipher suites:
-//! TLS_AES_128_GCM_SHA256, TLS_AES_256_GCM_SHA384 and
-//! TLS_CHACHA20_POLY1305_SHA256 (AES first when the CPU has AES
-//! instructions, as Go); key exchange: X25519, P-256 or P-384 (after a
-//! HelloRetryRequest); server signatures: ECDSA (P-256, P-384), Ed25519 and
-//! RSA-PSS. TLS 1.2 (when the server does not speak 1.3): ECDHE with
-//! AES-GCM, ChaCha20-Poly1305 or (last) AES-CBC with HMAC-SHA1 (Go's
-//! defaults), ECDSA, Ed25519 and RSA certificates (PKCS#1 v1.5 or PSS), the
-//! extended master secret; no renegotiation. Client certificates:
+//! The server's certificate is verified using `crypto::x509` (with the
+//! system's root certificates; on macOS and Windows using the platform's
+//! verifier) for the domain given to `connect`; the builder can add roots,
+//! disable the system roots, or (`danger_*`) skip verification checks.
+//! Cipher suites: `TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`, and
+//! `TLS_CHACHA20_POLY1305_SHA256` (AES preferred when the CPU has AES
+//! instructions); key exchange: X25519, P-256, or P-384 (after a
+//! HelloRetryRequest); server signatures: ECDSA (P-256, P-384), Ed25519,
+//! and RSA-PSS. TLS 1.2 (when the server does not speak 1.3): ECDHE with
+//! AES-GCM, ChaCha20-Poly1305, or (last) AES-CBC with HMAC-SHA1, ECDSA,
+//! Ed25519, and RSA certificates (PKCS#1 v1.5 or PSS), and the extended
+//! master secret; no renegotiation. Client certificates:
 //! `TlsConnectorBuilder::identity` (sent when the server asks). Session
-//! resumption with tickets (servers send them; clients keep them with
-//! `TlsConnectorBuilder::session_cache`), as Go; no 0-RTT.
+//! resumption uses tickets (servers send them; clients cache them with
+//! `TlsConnectorBuilder::session_cache`); 0-RTT is not supported.
 //!
-//! Servers: a `TlsAcceptor` of an `Identity` (a certificate chain and its
-//! key: RSA, ECDSA P-256 or P-384, Ed25519) accepts TLS 1.3 and 1.2
-//! clients the same way (`client_auth` asks clients for certificates, as
-//! Go's `ClientAuth`).
+//! Servers: a `TlsAcceptor` configured with an `Identity` (a certificate
+//! chain and its key: RSA, ECDSA P-256 or P-384, or Ed25519) accepts TLS
+//! 1.3 and 1.2 clients (`client_auth` configures client certificate
+//! authentication).
+
+use std::{
+    cmp,
+    fmt::{self, Debug, Display, Formatter},
+    io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    marker::Unpin,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
+};
 
 pub use crypto::x509::Certificate;
-use std::{cmp, fmt::{self, Debug, Display, Formatter}, io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf}, marker::Unpin, pin::Pin, sync::{Arc, Mutex}, task::{Context, Poll}};
 use crypto::{
-        Digest,
-        aead::{AeadInPlace, KeyInit},
-        aes::{Aes128, Aes256},
-        aes_gcm::{Aes128Gcm, Aes256Gcm},
-        chacha20poly1305::ChaCha20Poly1305,
-        ed25519,
-        hkdf::Hkdf,
-        hmac::{Hmac, Mac},
-        p256, p384,
-        rsa::{Pkcs1v15Sign, Pss},
-        sha1::Sha1,
-        sha2::{Sha256, Sha384, Sha512},
-        subtle::constant_time_eq,
-        x509::{self, CertPool, PublicKey, VerifyOptions},
-        x25519,
-    };
+    Digest,
+    aead::{AeadInPlace, KeyInit},
+    aes::{Aes128, Aes256},
+    aes_gcm::{Aes128Gcm, Aes256Gcm},
+    chacha20poly1305::ChaCha20Poly1305,
+    ed25519,
+    hkdf::Hkdf,
+    hmac::{Hmac, Mac},
+    p256, p384,
+    rsa::{Pkcs1v15Sign, Pss},
+    sha1::Sha1,
+    sha2::{Sha256, Sha384, Sha512},
+    subtle::constant_time_eq,
+    x509::{self, CertPool, PublicKey, VerifyOptions},
+    x25519,
+};
 use rand::{RngCore, rngs::OsRng};
 
 fn push_be16(out: &mut Vec<u8>, v: usize) {
@@ -82,7 +94,7 @@ fn push_be24(out: &mut Vec<u8>, v: usize) {
 /// A TLS error: why the handshake or a record failed.
 ///
 /// It converts into an [`io::Error`] (so `?` works in functions returning
-/// `io::Result`); its text is Go's message.
+/// `io::Result`).
 pub struct Error {
     msg: String,
     cert: Option<x509::Error>,
@@ -225,11 +237,11 @@ pub struct TlsConnectorBuilder {
 }
 
 impl TlsConnectorBuilder {
-    /// Keeps up to capacity sessions (by server name) from the servers'
-    /// tickets and resumes them, skipping the certificates and their
-    /// signatures (Go's ClientSessionCache with an LRU of capacity; off by
-    /// default as Go's: tickets let servers link a client's connections).
-    /// Clones of the connector share the cache.
+    /// Keeps up to `capacity` sessions (keyed by server name, LRU-evicted)
+    /// from server tickets and resumes them, skipping certificate
+    /// verification and signatures. Off by default because session tickets
+    /// allow servers to link a client's connections. Clones of the
+    /// connector share the cache.
     pub fn session_cache(&mut self, capacity: usize) -> &mut TlsConnectorBuilder {
         self.cache = if capacity == 0 {
             None
@@ -513,8 +525,7 @@ impl<S> TlsStream<S> {
         self.conn.peer_certs.as_slice()
     }
 
-    /// Whether the handshake resumed an earlier session (Go's
-    /// `ConnectionState.DidResume`).
+    /// Whether the handshake resumed an earlier session.
     pub fn did_resume(&self) -> bool {
         self.conn.resumed
     }
@@ -3804,12 +3815,10 @@ impl Identity {
     /// native-tls ("PRIVATE KEY"), or PKCS#1 or SEC 1 ("RSA PRIVATE KEY",
     /// "EC PRIVATE KEY").
     pub fn from_pkcs8(pem: &[u8], key: &[u8]) -> Result<Identity, Error> {
-        let certs = Certificate::from_pem_many(pem).map_err(|e: x509::Error| -> Error {
-            Error::new(format!("tls: {}", e).as_str())
-        })?;
-        let k = x509::parse_private_key_pem(key).map_err(|e: x509::Error| -> Error {
-            Error::new(format!("tls: {}", e).as_str())
-        })?;
+        let certs = Certificate::from_pem_many(pem)
+            .map_err(|e: x509::Error| -> Error { Error::new(format!("tls: {}", e).as_str()) })?;
+        let k = x509::parse_private_key_pem(key)
+            .map_err(|e: x509::Error| -> Error { Error::new(format!("tls: {}", e).as_str()) })?;
         Identity::from_parts(certs, k)
     }
 
@@ -3830,8 +3839,7 @@ impl Identity {
     }
 }
 
-/// Whether a server asks clients for certificates and checks them (Go's
-/// `ClientAuthType`).
+/// Whether a server asks clients for certificates and verifies them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClientAuth {
     /// Not asked (the default).
@@ -3871,8 +3879,7 @@ impl TlsAcceptorBuilder {
     }
 
     /// The application protocols the server speaks (ALPN), most preferred
-    /// first (as Go's `NextProtos`; native-tls has none): a client offering
-    /// others is refused.
+    /// first: a client offering only other protocols is refused.
     pub fn alpn_protocols(&mut self, protocols: &[&str]) -> &mut TlsAcceptorBuilder {
         self.alpn = protocols
             .iter()
@@ -3881,14 +3888,14 @@ impl TlsAcceptorBuilder {
         self
     }
 
-    /// Asks clients for certificates (as Go's `Config.ClientAuth`).
+    /// Configures whether the server asks clients for certificates.
     pub fn client_auth(&mut self, mode: ClientAuth) -> &mut TlsAcceptorBuilder {
         self.client_auth = mode;
         self
     }
 
-    /// Trusts cert as a root for client certificates (Go's `ClientCAs`; none
-    /// added: the system's roots).
+    /// Trusts `cert` as a root for client certificates (when none are
+    /// added, the system's root certificates are used).
     pub fn add_client_ca(&mut self, cert: Certificate) -> &mut TlsAcceptorBuilder {
         self.client_cas.push(cert);
         self
@@ -3932,7 +3939,7 @@ struct AcceptorInner {
     v12: bool,
     v13: bool,
     /// The key the session tickets are sealed with (AES-256-GCM; random
-    /// per acceptor and its clones, as Go's per-Config keys).
+    /// per acceptor and its clones).
     ticket_key: Vec<u8>,
 }
 
@@ -4809,9 +4816,8 @@ impl ServerHandshake {
                 }
             }
         }
-        let chacha_first = first_ok == Some(0xcca9)
-            || first_ok == Some(0xcca8)
-            || !crypto::aes::has_hardware();
+        let chacha_first =
+            first_ok == Some(0xcca9) || first_ok == Some(0xcca8) || !crypto::aes::has_hardware();
         let mut suite: Option<Suite12> = None;
         for x in suites12(!chacha_first).iter() {
             if suite.is_none() && x.ecdsa == ecdsa && ch.suites.contains(&x.id) {
@@ -5254,8 +5260,7 @@ fn pick_scheme(key: &x509::PrivateKey, offered: &[u16], tls13: bool) -> Option<u
 
 // signed's signature by key under scheme.
 fn sign_with(key: &x509::PrivateKey, scheme: u16, signed: &[u8]) -> Result<Vec<u8>, Error> {
-    let fail =
-        |_e: crypto::rsa::Error| -> Error { Error::with_alert("tls: signing failed", 80) };
+    let fail = |_e: crypto::rsa::Error| -> Error { Error::with_alert("tls: signing failed", 80) };
     match key {
         x509::PrivateKey::P256(k) => {
             let h = if scheme == 0x0503 {
