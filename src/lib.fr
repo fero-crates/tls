@@ -364,7 +364,7 @@ impl TlsConnectorBuilder {
         }
         let mut pool: Option<CertPool> = None;
         if self.builtin_roots {
-            if self.roots.len() > 0 {
+            if !self.roots.is_empty() {
                 let mut p = x509::system_cert_pool()
                     .map_err(|e: x509::Error| -> Error { Error::new(e.to_string().as_str()) })?;
                 for c in self.roots.iter() {
@@ -514,7 +514,7 @@ impl<S> TlsStream<S> {
 
     /// The peer's leaf certificate.
     pub fn peer_certificate(&self) -> Result<Option<Certificate>, Error> {
-        if self.conn.peer_certs.len() == 0 {
+        if self.conn.peer_certs.is_empty() {
             return Ok(None);
         }
         Ok(Some(self.conn.peer_certs[0].clone()))
@@ -742,7 +742,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
                 Poll::Pending => return Poll::Pending,
             }
         }
-        if buf.len() == 0 {
+        if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
         let n = cmp::min(buf.len(), MAX_PLAINTEXT);
@@ -1215,10 +1215,10 @@ impl Conn {
         }
         self.read.seq += 1;
         // The type is the last non-zero byte.
-        while body.len() > 0 && body[body.len() - 1] == 0 {
+        while !body.is_empty() && body[body.len() - 1] == 0 {
             body.pop();
         }
-        if body.len() == 0 {
+        if body.is_empty() {
             return Err(Error::new("tls: record without a content type"));
         }
         let inner = body.pop().unwrap();
@@ -1314,7 +1314,7 @@ impl Conn {
             if kind != HANDSHAKE {
                 return Err(Error::new("tls: unexpected record during the handshake"));
             }
-            if self.read.cipher.is_some() && body.len() == 0 {
+            if self.read.cipher.is_some() && body.is_empty() {
                 return Err(Error::new("tls: empty handshake record"));
             }
             self.hs_buf.extend_from_slice(body.as_slice());
@@ -1411,7 +1411,7 @@ impl Conn {
         let nonce = m.vec8()?;
         let ticket = m.vec16()?;
         m.vec16()?;
-        if m.left() != 0 || ticket.len() == 0 {
+        if m.left() != 0 || ticket.is_empty() {
             return Err(Error::new("tls: invalid NewSessionTicket message"));
         }
         if lifetime == 0 {
@@ -2202,8 +2202,8 @@ impl Handshake {
         b.push(0);
         let mut ext: Vec<u8> = Vec::new();
         // server_name
-        if self.c.inner.b.sni && self.domain.len() > 0 && !is_ip(self.domain.as_str()) {
-            let name = if self.domain.ends_with(".") {
+        if self.c.inner.b.sni && !self.domain.is_empty() && !is_ip(self.domain.as_str()) {
+            let name = if self.domain.ends_with('.') {
                 &self.domain[..self.domain.len() - 1]
             } else {
                 self.domain.as_str()
@@ -2230,7 +2230,7 @@ impl Handshake {
             push_be16(&mut ext, *s as usize);
         }
         // application_layer_protocol_negotiation
-        if self.c.inner.b.alpn.len() > 0 {
+        if !self.c.inner.b.alpn.is_empty() {
             let mut list: Vec<u8> = Vec::new();
             for p in self.c.inner.b.alpn.iter() {
                 list.push(p.len() as u8);
@@ -2341,7 +2341,7 @@ impl Handshake {
         msg.extend_from_slice(b.as_slice());
         if let Some(suite) = psk_suite {
             // (After a HelloRetryRequest the transcript so far precedes it.)
-            let prefix: Vec<u8> = if cookie.is_some() || self.transcript.len() > 0 {
+            let prefix: Vec<u8> = if cookie.is_some() || !self.transcript.is_empty() {
                 self.transcript.clone()
             } else {
                 Vec::new()
@@ -2492,7 +2492,7 @@ impl Handshake {
         let master = suite.extract(derived2.as_slice(), zeros.as_slice());
         // (A dummy change_cipher_spec for middleboxes when the session ID
         // is not empty, as Go, before the first encrypted record.)
-        if !sent_ccs && self.session_id.len() > 0 {
+        if !sent_ccs && !self.session_id.is_empty() {
             conn.write_record_async(s, CHANGE_CIPHER_SPEC, &[1])
                 .await
                 .map_err(io_err)?;
@@ -2516,7 +2516,7 @@ impl Handshake {
             let mut am = Msg::new(a.as_slice());
             let mut list = Msg::new(am.vec16()?.as_slice());
             let p = list.vec8()?;
-            if list.left() != 0 || am.left() != 0 || p.len() == 0 {
+            if list.left() != 0 || am.left() != 0 || p.is_empty() {
                 return Err(Error::new("tls: server selected invalid ALPN protocol"));
             }
             let mut offered = false;
@@ -2852,7 +2852,7 @@ impl Handshake {
                 })?,
             );
         }
-        if out.len() == 0 {
+        if out.is_empty() {
             return Err(Error::new("tls: received empty certificates message"));
         }
         Ok(out)
@@ -2866,7 +2866,7 @@ impl Handshake {
         let mut opts = VerifyOptions::default();
         opts.roots = self.c.inner.roots.clone();
         if !self.c.inner.b.invalid_hostnames {
-            let d = if self.domain.ends_with(".") {
+            let d = if self.domain.ends_with('.') {
                 &self.domain[..self.domain.len() - 1]
             } else {
                 self.domain.as_str()
@@ -3136,7 +3136,7 @@ fn alpn_choice(a: &[u8], offered: &[String]) -> Result<Vec<u8>, Error> {
     let mut am = Msg::new(a);
     let mut list = Msg::new(am.vec16()?.as_slice());
     let p = list.vec8()?;
-    if list.left() != 0 || am.left() != 0 || p.len() == 0 {
+    if list.left() != 0 || am.left() != 0 || p.is_empty() {
         return Err(Error::new("tls: server selected invalid ALPN protocol"));
     }
     for o in offered.iter() {
@@ -3262,7 +3262,7 @@ impl Handshake {
                 },
             )?);
         }
-        if certs.len() == 0 {
+        if certs.is_empty() {
             return Err(Error::with_alert(
                 "tls: received empty certificates message",
                 42,
@@ -3595,7 +3595,7 @@ impl Handshake {
             return Err(decode_error());
         }
         if let Some(cache) = &self.c.inner.b.cache {
-            if ticket.len() == 0 {
+            if ticket.is_empty() {
                 return Ok(());
             }
             let lifetime = if hint == 0 || hint > TICKET_LIFETIME {
@@ -3824,7 +3824,7 @@ impl Identity {
 
     /// The chain (the leaf first) and the leaf's key.
     pub fn from_parts(certs: Vec<Certificate>, key: x509::PrivateKey) -> Result<Identity, Error> {
-        if certs.len() == 0 {
+        if certs.is_empty() {
             return Err(Error::new("tls: no certificates"));
         }
         if !key.matches(&certs[0]) {
@@ -3974,7 +3974,7 @@ impl TlsAcceptor {
     // (std::http) The acceptor offering protocols by ALPN if it was given
     // none (as Go's server fills an empty NextProtos).
     pub fn with_default_alpn(&self, protocols: &[&str]) -> TlsAcceptor {
-        if self.inner.b.alpn.len() > 0 {
+        if !self.inner.b.alpn.is_empty() {
             return self.clone();
         }
         let mut inner = (*self.inner).clone();
@@ -4154,7 +4154,7 @@ fn parse_client_hello(msg: &[u8]) -> Result<ClientHello, Error> {
             while bm.left() > 0 {
                 ch.binders.push(bm.vec8()?);
             }
-            if x.left() != 0 || ch.binders.len() != ch.psk_ids.len() || ch.psk_ids.len() == 0 {
+            if x.left() != 0 || ch.binders.len() != ch.psk_ids.len() || ch.psk_ids.is_empty() {
                 return Err(decode_error());
             }
         } else if e.0 == 45 {
@@ -4221,8 +4221,8 @@ impl ServerHandshake {
         let need_certs = self.a.inner.b.client_auth == ClientAuth::RequireAnyClientCert
             || self.a.inner.b.client_auth == ClientAuth::RequireAndVerifyClientCert;
         now < sess.created + TICKET_LIFETIME
-            && !(need_certs && sess.certs.len() == 0)
-            && !(sess.certs.len() > 0 && now as i64 > sess.certs[0].not_after())
+            && !(need_certs && sess.certs.is_empty())
+            && !(!sess.certs.is_empty() && now as i64 > sess.certs[0].not_after())
     }
 
     // A TLS 1.2 NewSessionTicket for the session (master secret).
@@ -4262,7 +4262,7 @@ impl ServerHandshake {
         tls13: bool,
     ) -> Result<(), Error> {
         let mode = self.a.inner.b.client_auth;
-        if certs.len() == 0 {
+        if certs.is_empty() {
             if mode == ClientAuth::RequireAnyClientCert
                 || mode == ClientAuth::RequireAndVerifyClientCert
             {
@@ -4277,7 +4277,7 @@ impl ServerHandshake {
             || mode == ClientAuth::RequireAndVerifyClientCert
         {
             let mut opts = VerifyOptions::default();
-            if self.a.inner.b.client_cas.len() > 0 {
+            if !self.a.inner.b.client_cas.is_empty() {
                 let mut p = CertPool::new();
                 for c in self.a.inner.b.client_cas.iter() {
                     p.add_cert(c.clone());
@@ -4306,7 +4306,7 @@ impl ServerHandshake {
     // The protocol for the client's ALPN list (the server's preference);
     // an error when both have lists that do not meet (as Go).
     fn alpn(&self, offered: &[Vec<u8>]) -> Result<Option<Vec<u8>>, Error> {
-        if offered.len() == 0 || self.a.inner.b.alpn.len() == 0 {
+        if offered.is_empty() || self.a.inner.b.alpn.is_empty() {
             return Ok(None);
         }
         for p in self.a.inner.b.alpn.iter() {
@@ -4353,7 +4353,7 @@ impl ServerHandshake {
         if self.a.inner.v13 && ch.versions.contains(&0x0304) {
             return self.run13(conn, s, ch, msg).await;
         }
-        let v12 = if ch.versions.len() > 0 {
+        let v12 = if !ch.versions.is_empty() {
             ch.versions.contains(&0x0303)
         } else {
             ch.version >= 0x0303
@@ -4461,7 +4461,7 @@ impl ServerHandshake {
             t2.extend_from_slice(h.as_slice());
             self.transcript = t2;
             self.write_msg(conn, s, hrr.as_slice()).await?;
-            if ch.session_id.len() > 0 {
+            if !ch.session_id.is_empty() {
                 conn.write_record_async(s, CHANGE_CIPHER_SPEC, &[1])
                     .await
                     .map_err(io_err)?;
@@ -4499,7 +4499,7 @@ impl ServerHandshake {
         // checkForResumption); its binder must verify.
         let mut resumed: Option<ServerSession> = None;
         let mut psk_index = 0usize;
-        if ch.psk_ids.len() > 0 && ch.psk_modes.contains(&1) {
+        if !ch.psk_ids.is_empty() && ch.psk_modes.contains(&1) {
             let mut i = 0;
             while i < ch.psk_ids.len() && resumed.is_none() {
                 if let Some(sess) = open_ticket(
@@ -4561,7 +4561,7 @@ impl ServerHandshake {
             ext.as_slice(),
         );
         self.write_msg(conn, s, sh.as_slice()).await?;
-        if !sent_ccs && ch.session_id.len() > 0 {
+        if !sent_ccs && !ch.session_id.is_empty() {
             conn.write_record_async(s, CHANGE_CIPHER_SPEC, &[1])
                 .await
                 .map_err(io_err)?;
@@ -4692,7 +4692,7 @@ impl ServerHandshake {
                 )?);
             }
             self.transcript.extend_from_slice(cm.as_slice());
-            let given = certs.len() > 0;
+            let given = !certs.is_empty();
             let leaf = if given { Some(certs[0].clone()) } else { None };
             self.client_certs(conn, certs, true)?;
             if let Some(leaf) = leaf {
@@ -4994,7 +4994,7 @@ impl ServerHandshake {
                 )?);
             }
             self.transcript.extend_from_slice(cm.as_slice());
-            if certs.len() > 0 {
+            if !certs.is_empty() {
                 client_leaf = Some(certs[0].clone());
             }
             self.client_certs(conn, certs, false)?;
