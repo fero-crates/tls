@@ -50,6 +50,8 @@
 //! 1.3 and 1.2 clients (`client_auth` configures client certificate
 //! authentication).
 
+#![deny(missing_docs)]
+
 use std::{
     cmp,
     fmt::{self, Debug, Display, Formatter},
@@ -1949,10 +1951,9 @@ impl SessionCache {
 }
 
 fn now_ms() -> u64 {
-    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        Ok(d) => d.as_millis() as u64,
-        Err(_) => 0,
-    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 fn read_be(b: &[u8]) -> u64 {
@@ -2617,6 +2618,7 @@ impl Handshake {
 
     // The server's Finished, the client's flight, the traffic keys; the
     // resumption secret kept for the server's tickets.
+    #[allow(too_many_arguments)]
     async fn finish13<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         conn: &mut Conn,
@@ -3694,14 +3696,10 @@ fn check_key_exchange_signature(
                 ));
             };
             match key {
-                PublicKey::P256(k) => match p256::ecdsa::Signature::from_der(sig) {
-                    Ok(x) => k.verify_prehash(h.as_slice(), &x).is_ok(),
-                    Err(_) => false,
-                },
-                PublicKey::P384(k) => match p384::ecdsa::Signature::from_der(sig) {
-                    Ok(x) => k.verify_prehash(h.as_slice(), &x).is_ok(),
-                    Err(_) => false,
-                },
+                PublicKey::P256(k) => p256::ecdsa::Signature::from_der(sig)
+                    .is_ok_and(|x| k.verify_prehash(h.as_slice(), &x).is_ok()),
+                PublicKey::P384(k) => p384::ecdsa::Signature::from_der(sig)
+                    .is_ok_and(|x| k.verify_prehash(h.as_slice(), &x).is_ok()),
                 _ => false,
             }
         }
@@ -3712,10 +3710,7 @@ fn check_key_exchange_signature(
                     47,
                 ));
             }
-            match ed25519::Signature::from_slice(sig) {
-                Ok(x) => k.verify(signed, &x).is_ok(),
-                Err(_) => false,
-            }
+            ed25519::Signature::from_slice(sig).is_ok_and(|x| k.verify(signed, &x).is_ok())
         }
         PublicKey::Unsupported(_) => {
             return Err(Error::with_alert("tls: unsupported certificate key", 43));
@@ -3742,12 +3737,10 @@ fn check_certificate_verify(
                     "tls: certificate used with invalid signature algorithm",
                 ));
             }
-            match p256::ecdsa::Signature::from_der(sig) {
-                Ok(s) => k
-                    .verify_prehash(Sha256::digest(signed).as_slice(), &s)
-                    .is_ok(),
-                Err(_) => false,
-            }
+            p256::ecdsa::Signature::from_der(sig).is_ok_and(|s| {
+                k.verify_prehash(Sha256::digest(signed).as_slice(), &s)
+                    .is_ok()
+            })
         }
         PublicKey::P384(k) => {
             if scheme != 0x0503 {
@@ -3755,12 +3748,10 @@ fn check_certificate_verify(
                     "tls: certificate used with invalid signature algorithm",
                 ));
             }
-            match p384::ecdsa::Signature::from_der(sig) {
-                Ok(s) => k
-                    .verify_prehash(Sha384::digest(signed).as_slice(), &s)
-                    .is_ok(),
-                Err(_) => false,
-            }
+            p384::ecdsa::Signature::from_der(sig).is_ok_and(|s| {
+                k.verify_prehash(Sha384::digest(signed).as_slice(), &s)
+                    .is_ok()
+            })
         }
         PublicKey::Rsa(k) => {
             if scheme == 0x0804 {
@@ -3784,10 +3775,7 @@ fn check_certificate_verify(
                     "tls: certificate used with invalid signature algorithm",
                 ));
             }
-            match ed25519::Signature::from_slice(sig) {
-                Ok(s) => k.verify(signed, &s).is_ok(),
-                Err(_) => false,
-            }
+            ed25519::Signature::from_slice(sig).is_ok_and(|s| k.verify(signed, &s).is_ok())
         }
         PublicKey::Unsupported(_) => return Err(Error::new("tls: unsupported certificate key")),
     };
@@ -4198,13 +4186,12 @@ impl ServerHandshake {
     }
 
     fn scheme(&self, offered: &[u16], tls13: bool) -> Result<u16, Error> {
-        match pick_scheme(self.key(), offered, tls13) {
-            Some(x) => Ok(x),
-            None => Err(Error::with_alert(
+        pick_scheme(self.key(), offered, tls13).ok_or_else(|| {
+            Error::with_alert(
                 "tls: peer doesn't support any of the certificate's signature algorithms",
                 40,
-            )),
-        }
+            )
+        })
     }
 
     fn sign(&self, scheme: u16, signed: &[u8]) -> Result<Vec<u8>, Error> {
@@ -4881,9 +4868,7 @@ impl ServerHandshake {
         // ServerHello (the downgrade sentinel when TLS 1.3 was possible).
         let mut random = server_random();
         if self.a.inner.v13 {
-            for i in 0..8 {
-                random[24 + i] = DOWNGRADE_TLS12[i];
-            }
+            random[24..32].copy_from_slice(&DOWNGRADE_TLS12);
         }
         let mut ext: Vec<u8> = Vec::new();
         if ch.reneg {
@@ -5132,9 +5117,7 @@ impl ServerHandshake {
     ) -> Result<(), Error> {
         let mut random = server_random();
         if self.a.inner.v13 {
-            for i in 0..8 {
-                random[24 + i] = DOWNGRADE_TLS12[i];
-            }
+            random[24..32].copy_from_slice(&DOWNGRADE_TLS12);
         }
         let mut ext: Vec<u8> = Vec::new();
         if ch.reneg {
@@ -5878,14 +5861,14 @@ mod tests {
                     let n = String::from_utf8_lossy(line.as_slice())
                         .parse::<usize>()
                         .unwrap_or(0);
-                    let alpn = match tls.negotiated_alpn().unwrap() {
-                        Some(p) => String::from_utf8_lossy(p.as_slice()).into_owned(),
-                        None => "-".to_string(),
-                    };
-                    let peer = match tls.peer_certificate().unwrap() {
-                        Some(c) => c.subject().common_name().to_string(),
-                        None => "-".to_string(),
-                    };
+                    let alpn = tls.negotiated_alpn().unwrap().map_or_else(
+                        || "-".to_string(),
+                        |p| String::from_utf8_lossy(p.as_slice()).into_owned(),
+                    );
+                    let peer = tls.peer_certificate().unwrap().map_or_else(
+                        || "-".to_string(),
+                        |c| c.subject().common_name().to_string(),
+                    );
                     let head = format!("{} {} {}\n", tls.server_name().unwrap_or("-"), alpn, peer);
                     let _ = tls.write_all(head.as_bytes()).await;
                     let mut data: Vec<u8> = Vec::new();

@@ -5,13 +5,20 @@
 // ClientAuth mode, session resumption, io::aio::split, and mid-record read
 // timeout recovery. (The https test moves to G6 once std::http is ported.)
 
-use std::{io::{self, AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}, sync::{
+use std::{
+    io::{self, AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::{
         Arc,
         atomic::{AtomicI32, Ordering},
-    }, task::{self, block_on}, time::{self, Duration}};
+    },
+    task::{self, block_on},
+    time::{self, Duration},
+};
+
 use tls::{
-        Certificate, ClientAuth, Identity, Protocol, TlsAcceptor, TlsConnector, TlsConnectorBuilder,
-    };
+    Certificate, ClientAuth, Identity, Protocol, TlsAcceptor, TlsConnector, TlsConnectorBuilder,
+};
 
 fn identity(cert: &str, key: &str) -> Identity {
     Identity::from_pkcs8(cert.as_bytes(), key.as_bytes()).unwrap()
@@ -52,14 +59,14 @@ async fn server(acceptor: TlsAcceptor) -> u16 {
                 let n = String::from_utf8_lossy(line.as_slice())
                     .parse::<usize>()
                     .unwrap_or(0);
-                let alpn = match tls.negotiated_alpn().unwrap() {
-                    Some(p) => String::from_utf8_lossy(p.as_slice()).into_owned(),
-                    None => "-".to_string(),
-                };
-                let peer = match tls.peer_certificate().unwrap() {
-                    Some(c) => c.subject().common_name().to_string(),
-                    None => "-".to_string(),
-                };
+                let alpn = tls.negotiated_alpn().unwrap().map_or_else(
+                    || "-".to_string(),
+                    |p| String::from_utf8_lossy(p.as_slice()).into_owned(),
+                );
+                let peer = tls.peer_certificate().unwrap().map_or_else(
+                    || "-".to_string(),
+                    |c| c.subject().common_name().to_string(),
+                );
                 let head = format!("{} {} {}\n", tls.server_name().unwrap_or("-"), alpn, peer);
                 let _ = tls.write_all(head.as_bytes()).await;
                 let mut data: Vec<u8> = Vec::new();
@@ -97,7 +104,10 @@ async fn fetch(
     if let Err(e) = tls.read_to_end(&mut out).await {
         return Err(e.to_string());
     }
-    let text_end = out.iter().position(|b: &u8| -> bool { *b == b'\n' }).unwrap();
+    let text_end = out
+        .iter()
+        .position(|b: &u8| -> bool { *b == b'\n' })
+        .unwrap();
     let head = String::from_utf8_lossy(&out[..text_end]).into_owned();
     let data = &out[text_end + 1..];
     assert_eq!(data.len(), n);
@@ -264,7 +274,10 @@ async fn fetch_resumed(b: &mut TlsConnectorBuilder, port: u16) -> (bool, String,
     tls.write_all(b"10\n").await.unwrap();
     let mut out: Vec<u8> = Vec::new();
     tls.read_to_end(&mut out).await.unwrap();
-    let end = out.iter().position(|b: &u8| -> bool { *b == b'\n' }).unwrap();
+    let end = out
+        .iter()
+        .position(|b: &u8| -> bool { *b == b'\n' })
+        .unwrap();
     (
         tls.did_resume(),
         String::from_utf8_lossy(&out[..end]).into_owned(),
@@ -398,7 +411,10 @@ fn read_timeout_inside_record_resumes_cleanly() {
             .await
             .unwrap()
             .unwrap();
-        let text_end = out.iter().position(|b: &u8| -> bool { *b == b'\n' }).unwrap();
+        let text_end = out
+            .iter()
+            .position(|b: &u8| -> bool { *b == b'\n' })
+            .unwrap();
         assert_eq!(String::from_utf8_lossy(&out[..text_end]).into_owned(), "localhost - -".to_string());
         assert_eq!(out.len() - text_end - 1, 100);
     });
