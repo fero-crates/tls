@@ -41,9 +41,8 @@ async fn server(acceptor: TlsAcceptor) -> u16 {
             };
             let a = acceptor.clone();
             task::spawn(async move {
-                let mut tls = match a.accept(stream).await {
-                    Ok(t) => t,
-                    Err(_) => return,
+                let Ok(mut tls) = a.accept(stream).await else {
+                    return;
                 };
                 let mut line: Vec<u8> = Vec::new();
                 let mut byte = [0u8; 1];

@@ -2777,13 +2777,10 @@ impl Handshake {
         if m.left() != 0 {
             return Err(decode_error());
         }
-        let sv = match ext_of(&exts, 43) {
-            Some(v) => v,
-            None => {
-                return Err(Error::new(
-                    "tls: server selected TLS 1.2 or older, and only TLS 1.3 is implemented",
-                ));
-            }
+        let Some(sv) = ext_of(&exts, 43) else {
+            return Err(Error::new(
+                "tls: server selected TLS 1.2 or older, and only TLS 1.3 is implemented",
+            ));
         };
         if version != 0x0303 || sv.len() != 2 || sv[0] != 3 || sv[1] != 4 {
             return Err(Error::new("tls: server selected an invalid version"));
@@ -2808,9 +2805,8 @@ impl Handshake {
                 return Err(Error::new("tls: server selected an invalid PSK"));
             }
         }
-        let ks = match ext_of(&exts, 51) {
-            Some(k) => k,
-            None => return Err(Error::new("tls: server did not send a key share")),
+        let Some(ks) = ext_of(&exts, 51) else {
+            return Err(Error::new("tls: server did not send a key share"));
         };
         let mut km = Msg::new(ks.as_slice());
         let group = km.u16()? as u16;
@@ -3192,14 +3188,11 @@ impl Handshake {
                 suite = Some(*x);
             }
         }
-        let suite = match suite {
-            Some(x) => x,
-            None => {
-                return Err(Error::with_alert(
-                    "tls: server chose an unconfigured cipher suite",
-                    47,
-                ));
-            }
+        let Some(suite) = suite else {
+            return Err(Error::with_alert(
+                "tls: server chose an unconfigured cipher suite",
+                47,
+            ));
         };
         if compression != 0 {
             return Err(Error::with_alert(
@@ -4386,14 +4379,11 @@ impl ServerHandshake {
                 suite = Suite::of(*id);
             }
         }
-        let suite = match suite {
-            Some(x) => x,
-            None => {
-                return Err(Error::with_alert(
-                    "tls: no cipher suite supported by both client and server",
-                    40,
-                ));
-            }
+        let Some(suite) = suite else {
+            return Err(Error::with_alert(
+                "tls: no cipher suite supported by both client and server",
+                40,
+            ));
         };
         let scheme = self.scheme(&ch.sig_algs, true)?;
         let alpn = self.alpn(&ch.alpn)?;
@@ -4421,14 +4411,11 @@ impl ServerHandshake {
                     g2 = Some(*g);
                 }
             }
-            let g = match g2 {
-                Some(x) => x,
-                None => {
-                    return Err(Error::with_alert(
-                        "tls: no ECDHE curve supported by both client and server",
-                        40,
-                    ));
-                }
+            let Some(g) = g2 else {
+                return Err(Error::with_alert(
+                    "tls: no ECDHE curve supported by both client and server",
+                    40,
+                ));
             };
             let mut ext: Vec<u8> = Vec::new();
             push_be16(&mut ext, 43);
@@ -4812,14 +4799,11 @@ impl ServerHandshake {
                 suite = Some(*x);
             }
         }
-        let suite = match suite {
-            Some(x) => x,
-            None => {
-                return Err(Error::with_alert(
-                    "tls: no cipher suite supported by both client and server",
-                    40,
-                ));
-            }
+        let Some(suite) = suite else {
+            return Err(Error::with_alert(
+                "tls: no cipher suite supported by both client and server",
+                40,
+            ));
         };
         let mut group: Option<u16> = None;
         for g in SERVER_GROUPS.iter() {
@@ -4827,14 +4811,11 @@ impl ServerHandshake {
                 group = Some(*g);
             }
         }
-        let group = match group {
-            Some(g) => g,
-            None => {
-                return Err(Error::with_alert(
-                    "tls: no ECDHE curve supported by both client and server",
-                    40,
-                ));
-            }
+        let Some(group) = group else {
+            return Err(Error::with_alert(
+                "tls: no ECDHE curve supported by both client and server",
+                40,
+            ));
         };
         let alpn = self.alpn(&ch.alpn)?;
         conn.alpn = alpn.clone();
@@ -5843,9 +5824,8 @@ mod tests {
                 };
                 let a = acceptor.clone();
                 task::spawn(async move {
-                    let mut tls = match a.accept(stream).await {
-                        Ok(t) => t,
-                        Err(_) => return,
+                    let Ok(mut tls) = a.accept(stream).await else {
+                        return;
                     };
                     let mut line: Vec<u8> = Vec::new();
                     let mut byte = [0u8; 1];
