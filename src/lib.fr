@@ -1,10 +1,10 @@
 //! Async TLS clients and servers (TLS 1.3, RFC 8446, and TLS 1.2, RFC 5246)
-//! over [`AsyncRead`] and [`AsyncWrite`].
+//! over `AsyncRead` and `AsyncWrite`.
 //!
 //! A [`TlsConnector`](crate::TlsConnector) wraps a connected async stream
 //! in a [`TlsStream`](crate::TlsStream), which implements `AsyncRead` and
 //! `AsyncWrite` for plaintext; a [`TlsAcceptor`](crate::TlsAcceptor) does
-//! the same for a server. Use [`std::time::timeout`] / `timeout_at` for
+//! the same for a server. Use `std::time::timeout` / `timeout_at` for
 //! handshake or I/O deadlines.
 //!
 //! # Examples
@@ -95,7 +95,7 @@ fn push_be24(out: &mut Vec<u8>, v: usize) {
 
 /// A TLS error: why the handshake or a record failed.
 ///
-/// It converts into an [`io::Error`] (so `?` works in functions returning
+/// It converts into an `io::Error` (so `?` works in functions returning
 /// `io::Result`).
 pub struct Error {
     msg: String,
@@ -474,9 +474,9 @@ impl TlsConnector {
 /// An encrypted async stream over the stream `S` (implementing `AsyncRead` and
 /// `AsyncWrite` for plaintext).
 ///
-/// Call [`TlsStream::shutdown`] (or [`AsyncWriteExt::shutdown`]) when done
+/// Call [`TlsStream::shutdown`] (or `AsyncWriteExt::shutdown`) when done
 /// writing to send `close_notify` and shut down the underlying stream's write
-/// half. Use [`std::io::aio::split`] to split into independent read and write
+/// half. Use `std::io::aio::split` to split into independent read and write
 /// halves.
 pub struct TlsStream<S> {
     conn: Conn,
@@ -2063,6 +2063,17 @@ fn open_ticket(key: &[u8], t: &[u8]) -> Option<ServerSession> {
     })
 }
 
+struct Tls13Secrets<'a> {
+    server_hs: &'a [u8],
+    client_hs: &'a [u8],
+    master: &'a [u8],
+}
+
+struct ClientCertRequest {
+    context: Vec<u8>,
+    schemes: Vec<u16>,
+}
+
 struct Handshake {
     c: TlsConnector,
     domain: String,
@@ -2542,32 +2553,34 @@ impl Handshake {
                     conn,
                     s,
                     suite,
-                    s_hs.as_slice(),
-                    c_hs.as_slice(),
-                    master.as_slice(),
-                    false,
-                    Vec::new(),
-                    Vec::new(),
+                    Tls13Secrets {
+                        server_hs: s_hs.as_slice(),
+                        client_hs: c_hs.as_slice(),
+                        master: master.as_slice(),
+                    },
+                    None,
                 )
                 .await;
         }
         // CertificateRequest, Certificate.
         let (mut t, mut msg) = conn.read_handshake_async(s).await?;
-        let mut cert_requested = false;
-        let mut request_context: Vec<u8> = Vec::new();
-        let mut request_schemes: Vec<u16> = Vec::new();
+        let mut cert_req: Option<ClientCertRequest> = None;
         if t == 13 {
-            cert_requested = true;
             let mut cm = Msg::new(&msg[4..]);
-            request_context = cm.vec8()?;
+            let request_context = cm.vec8()?;
             let rx = extensions(cm.vec16()?.as_slice())?;
             if cm.left() != 0 {
                 return Err(decode_error());
             }
+            let mut request_schemes: Vec<u16> = Vec::new();
             if let Some(sa) = ext_of(&rx, 13) {
                 let mut sm = Msg::new(sa.as_slice());
                 request_schemes = u16s(sm.vec16()?.as_slice())?;
             }
+            cert_req = Some(ClientCertRequest {
+                context: request_context,
+                schemes: request_schemes,
+            });
             self.transcript.extend_from_slice(msg.as_slice());
             let (t2, msg2) = conn.read_handshake_async(s).await?;
             t = t2;
@@ -2606,30 +2619,25 @@ impl Handshake {
             conn,
             s,
             suite,
-            s_hs.as_slice(),
-            c_hs.as_slice(),
-            master.as_slice(),
-            cert_requested,
-            request_context,
-            request_schemes,
+            Tls13Secrets {
+                server_hs: s_hs.as_slice(),
+                client_hs: c_hs.as_slice(),
+                master: master.as_slice(),
+            },
+            cert_req,
         )
         .await
     }
 
     // The server's Finished, the client's flight, the traffic keys; the
     // resumption secret kept for the server's tickets.
-    #[allow(too_many_arguments)]
     async fn finish13<S: AsyncRead + AsyncWrite + Unpin>(
         &mut self,
         conn: &mut Conn,
         s: &mut S,
         suite: Suite,
-        s_hs: &[u8],
-        c_hs: &[u8],
-        master: &[u8],
-        cert_requested: bool,
-        request_context: Vec<u8>,
-        request_schemes: Vec<u16>,
+        secrets: Tls13Secrets<'_>,
+        cert_req: Option<ClientCertRequest>,
     ) -> Result<(), Error> {
         // The server's Finished.
         let (t, fin) = conn.read_handshake_async(s).await?;
@@ -2638,7 +2646,7 @@ impl Handshake {
                 "tls: received unexpected handshake message instead of Finished",
             ));
         }
-        let s_key = suite.expand_label(s_hs, "finished", &[], suite.hash_len());
+        let s_key = suite.expand_label(secrets.server_hs, "finished", &[], suite.hash_len());
         let want = suite.hmac(
             s_key.as_slice(),
             suite.hash(self.transcript.as_slice()).as_slice(),
@@ -2652,15 +2660,15 @@ impl Handshake {
                 "tls: handshake data after the server's Finished in one record",
             ));
         }
-        let c_ap = suite.derive(master, "c ap traffic", self.transcript.as_slice());
-        let s_ap = suite.derive(master, "s ap traffic", self.transcript.as_slice());
+        let c_ap = suite.derive(secrets.master, "c ap traffic", self.transcript.as_slice());
+        let s_ap = suite.derive(secrets.master, "s ap traffic", self.transcript.as_slice());
         // The client's flight: if asked, its Certificate (empty without an
         // identity the server's schemes fit) and CertificateVerify;
         // Finished.
-        if cert_requested {
+        if let Some(req) = cert_req {
             let mut chosen: Option<(Identity, u16)> = None;
             if let Some(id) = &self.c.inner.b.identity {
-                if let Some(sc) = pick_scheme(&id.key, &request_schemes, true) {
+                if let Some(sc) = pick_scheme(&id.key, &req.schemes, true) {
                     chosen = Some((id.clone(), sc));
                 }
             }
@@ -2669,7 +2677,7 @@ impl Handshake {
                 Some((id, _)) => id.certs.clone(),
                 None => empty,
             };
-            let cm = certificate_msg(certs.as_slice(), Some(request_context.as_slice()));
+            let cm = certificate_msg(certs.as_slice(), Some(req.context.as_slice()));
             conn.write_record_async(s, HANDSHAKE, cm.as_slice())
                 .await
                 .map_err(io_err)?;
@@ -2687,7 +2695,7 @@ impl Handshake {
                 self.transcript.extend_from_slice(cv.as_slice());
             }
         }
-        let c_key = suite.expand_label(c_hs, "finished", &[], suite.hash_len());
+        let c_key = suite.expand_label(secrets.client_hs, "finished", &[], suite.hash_len());
         let verify = suite.hmac(
             c_key.as_slice(),
             suite.hash(self.transcript.as_slice()).as_slice(),
@@ -2704,7 +2712,8 @@ impl Handshake {
         // For tickets: the resumption master secret.
         if let Some(cache) = &self.c.inner.b.cache {
             self.transcript.extend_from_slice(fm.as_slice());
-            conn.res_master = suite.derive(master, "res master", self.transcript.as_slice());
+            conn.res_master =
+                suite.derive(secrets.master, "res master", self.transcript.as_slice());
             conn.cache = Some(cache.clone());
             conn.cache_key = self.domain.clone();
         }
