@@ -9,7 +9,7 @@
 //!
 //! # Examples
 //!
-//! ```no_run
+//! ```fero,no_run
 //! use std::{
 //!     io::{AsyncReadExt, AsyncWriteExt},
 //!     net::TcpStream,
@@ -17,7 +17,7 @@
 //!
 //! use tls::TlsConnector;
 //!
-//! async fn fetch() -> std::io::Result<Vec<u8>> {
+//! async fn main() -> std::io::Result<()> {
 //!     let connector = TlsConnector::new()?;
 //!     let stream = TcpStream::connect("example.com:443").await?;
 //!     let mut tls = connector.connect("example.com", stream).await?;
@@ -25,7 +25,8 @@
 //!         .await?;
 //!     let mut page = Vec::new();
 //!     tls.read_to_end(&mut page).await?;
-//!     Ok(page)
+//!     println!("read {} bytes", page.len());
+//!     Ok(())
 //! }
 //! ```
 //!
@@ -91,6 +92,173 @@ fn push_be24(out: &mut Vec<u8>, v: usize) {
     out.push((v >> 16) as u8);
     out.push((v >> 8) as u8);
     out.push(v as u8);
+}
+
+fn validate_alpns(protocols: &[String]) -> Result<(), Error> {
+    let mut total = 0usize;
+    for p in protocols.iter() {
+        if p.is_empty() || p.len() > 255 {
+            return Err(Error::new("tls: ALPN protocol name must be 1 to 255 bytes"));
+        }
+        total += 1 + p.len();
+    }
+    if total > 65533 {
+        return Err(Error::new("tls: ALPN protocol list too long"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[derive(Clone)]
+struct TestConfig {
+    hello: Option<(Vec<u8>, Vec<u8>)>,
+    rand: Option<Vec<u8>>,
+    suites: Option<Vec<u16>>,
+}
+
+#[cfg(test)]
+impl TestConfig {
+    fn new() -> TestConfig {
+        TestConfig {
+            hello: None,
+            rand: None,
+            suites: None,
+        }
+    }
+
+    fn has_rand(&self) -> bool {
+        self.rand.is_some()
+    }
+
+    fn filter_suites(&self, suites: &mut Vec<Suite>, suites12: &mut Vec<Suite12>) {
+        if let Some(only) = &self.suites {
+            *suites = suites
+                .iter()
+                .filter(|x: &&Suite| -> bool { only.contains(&x.id()) })
+                .map(|x: &Suite| -> Suite { *x })
+                .collect();
+            *suites12 = suites12
+                .iter()
+                .filter(|x: &&Suite12| -> bool { only.contains(&x.id) })
+                .map(|x: &Suite12| -> Suite12 { *x })
+                .collect();
+        }
+    }
+
+    fn make_rand(&self) -> TestRand {
+        TestRand {
+            bytes: self.rand.clone(),
+            at: 0,
+        }
+    }
+
+    fn hello(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        self.hello.clone()
+    }
+
+    fn has_hello(&self) -> bool {
+        self.hello.is_some()
+    }
+}
+
+#[cfg(not(test))]
+#[derive(Clone, Copy)]
+struct TestConfig;
+
+#[cfg(not(test))]
+impl TestConfig {
+    #[inline]
+    fn new() -> TestConfig {
+        TestConfig
+    }
+
+    #[inline]
+    fn has_rand(&self) -> bool {
+        false
+    }
+
+    #[inline]
+    fn filter_suites(&self, _suites: &mut Vec<Suite>, _suites12: &mut Vec<Suite12>) {}
+
+    #[inline]
+    fn make_rand(&self) -> TestRand {
+        TestRand
+    }
+
+    #[inline]
+    fn hello(&self) -> Option<(Vec<u8>, Vec<u8>)> {
+        None
+    }
+
+    #[inline]
+    fn has_hello(&self) -> bool {
+        false
+    }
+}
+
+#[cfg(test)]
+struct TestRand {
+    bytes: Option<Vec<u8>>,
+    at: usize,
+}
+
+#[cfg(test)]
+impl TestRand {
+    fn none() -> TestRand {
+        TestRand { bytes: None, at: 0 }
+    }
+
+    fn next_bytes(&mut self, n: usize) -> Vec<u8> {
+        match &self.bytes {
+            None => random_bytes(n),
+            Some(r) => {
+                if self.at + n > r.len() {
+                    panic!("tls: test randomness used up");
+                }
+                self.at += n;
+                r[self.at - n..self.at].to_vec()
+            }
+        }
+    }
+
+    fn drain_into(&mut self, dst: &mut TestRand) {
+        if let Some(t) = &self.bytes {
+            dst.bytes = Some(t[self.at..].to_vec());
+            dst.at = 0;
+            self.at = t.len();
+        }
+    }
+
+    fn transfer_remaining(&self, dst: &mut TestRand) {
+        if let Some(t) = &self.bytes {
+            if dst.bytes.is_none() {
+                dst.bytes = Some(t[self.at..].to_vec());
+                dst.at = 0;
+            }
+        }
+    }
+}
+
+#[cfg(not(test))]
+struct TestRand;
+
+#[cfg(not(test))]
+impl TestRand {
+    #[inline]
+    fn none() -> TestRand {
+        TestRand
+    }
+
+    #[inline]
+    fn next_bytes(&mut self, n: usize) -> Vec<u8> {
+        random_bytes(n)
+    }
+
+    #[inline]
+    fn drain_into(&mut self, _dst: &mut TestRand) {}
+
+    #[inline]
+    fn transfer_remaining(&self, _dst: &mut TestRand) {}
 }
 
 /// A TLS error: why the handshake or a record failed.
@@ -211,7 +379,7 @@ pub enum Protocol {
 ///
 /// # Examples
 ///
-/// ```no_run
+/// ```fero
 /// use tls::{Protocol, TlsConnector};
 ///
 /// let _connector = TlsConnector::builder()
@@ -231,11 +399,26 @@ pub struct TlsConnectorBuilder {
     alpn: Vec<String>,
     min: Option<Protocol>,
     max: Option<Protocol>,
-    test_hello: Option<(Vec<u8>, Vec<u8>)>,
-    test_rand: Option<Vec<u8>>,
-    test_suites: Option<Vec<u16>>,
+    test: TestConfig,
     identity: Option<Identity>,
     cache: Option<Arc<SessionCache>>,
+}
+
+impl Debug for TlsConnectorBuilder {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_struct("TlsConnectorBuilder")
+            .field("builtin_roots", &self.builtin_roots)
+            .field("roots", &self.roots.len())
+            .field("danger_accept_invalid_certs", &self.invalid_certs)
+            .field("danger_accept_invalid_hostnames", &self.invalid_hostnames)
+            .field("use_sni", &self.sni)
+            .field("alpn", &self.alpn)
+            .field("min_protocol_version", &self.min)
+            .field("max_protocol_version", &self.max)
+            .field("has_identity", &self.identity.is_some())
+            .field("has_session_cache", &self.cache.is_some())
+            .finish()
+    }
 }
 
 impl TlsConnectorBuilder {
@@ -248,10 +431,7 @@ impl TlsConnectorBuilder {
         self.cache = if capacity == 0 {
             None
         } else {
-            Some(Arc::new(SessionCache {
-                cap: capacity,
-                list: Mutex::new(Vec::new()),
-            }))
+            Some(Arc::new(SessionCache::new(capacity)))
         };
         self
     }
@@ -295,6 +475,9 @@ impl TlsConnectorBuilder {
     }
 
     /// The application protocols to offer (ALPN), most preferred first.
+    ///
+    /// Each protocol name must be 1 to 255 bytes long (validated by
+    /// [`TlsConnectorBuilder::build`]).
     pub fn request_alpns(&mut self, protocols: &[&str]) -> &mut TlsConnectorBuilder {
         self.alpn = protocols
             .iter()
@@ -323,7 +506,7 @@ impl TlsConnectorBuilder {
         hello: Vec<u8>,
         x25519_private: Vec<u8>,
     ) -> &mut TlsConnectorBuilder {
-        self.test_hello = Some((hello, x25519_private));
+        self.test.hello = Some((hello, x25519_private));
         self
     }
 
@@ -331,14 +514,14 @@ impl TlsConnectorBuilder {
     // the client random, the session ID, the key shares' private keys.)
     #[cfg(test)]
     fn test_randomness(&mut self, bytes: Vec<u8>) -> &mut TlsConnectorBuilder {
-        self.test_rand = Some(bytes);
+        self.test.rand = Some(bytes);
         self
     }
 
     // (Tests: offer only these cipher suites.)
     #[cfg(test)]
     fn test_cipher_suites(&mut self, ids: &[u16]) -> &mut TlsConnectorBuilder {
-        self.test_suites = Some(ids.to_vec());
+        self.test.suites = Some(ids.to_vec());
         self
     }
 
@@ -347,8 +530,10 @@ impl TlsConnectorBuilder {
     /// # Errors
     ///
     /// An [`Error`] if the newest version allowed is older than TLS 1.2,
-    /// or the versions allowed leave none.
+    /// the versions allowed leave none, or any configured ALPN protocol name
+    /// is empty or exceeds 255 bytes.
     pub fn build(&self) -> Result<TlsConnector, Error> {
+        validate_alpns(self.alpn.as_slice())?;
         // TLS 1.2 and 1.3 (Go's defaults).
         let v13 = match self.max {
             None | Some(Protocol::Tlsv13) => true,
@@ -411,6 +596,16 @@ pub struct TlsConnector {
     inner: Arc<ConnectorInner>,
 }
 
+impl Debug for TlsConnector {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_struct("TlsConnector")
+            .field("v12", &self.inner.v12)
+            .field("v13", &self.inner.v13)
+            .field("alpn", &self.inner.b.alpn)
+            .finish_non_exhaustive()
+    }
+}
+
 impl TlsConnector {
     /// Makes a connector with the defaults: the system's roots, TLS 1.2
     /// and 1.3, SNI, no session cache.
@@ -429,9 +624,7 @@ impl TlsConnector {
             alpn: Vec::new(),
             min: None,
             max: None,
-            test_hello: None,
-            test_rand: None,
-            test_suites: None,
+            test: TestConfig::new(),
             identity: None,
             cache: None,
         }
@@ -451,11 +644,7 @@ impl TlsConnector {
         };
         let mut hs = Handshake::new(self, domain);
         let r = hs.run(&mut s.conn, &mut s.stream).await;
-        if let Some(t) = &hs.rand {
-            if s.conn.rand.is_none() {
-                s.conn.rand = Some(t[hs.rand_at..].to_vec());
-            }
-        }
+        hs.rand.transfer_remaining(&mut s.conn.rand);
         if let Err(e) = r {
             // Tells the server why (as Go), if there is an alert for it.
             if e.alert != 0 {
@@ -481,6 +670,17 @@ impl TlsConnector {
 pub struct TlsStream<S> {
     conn: Conn,
     stream: S,
+}
+
+impl<S: Debug> Debug for TlsStream<S> {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_struct("TlsStream")
+            .field("stream", &self.stream)
+            .field("protocol_version", &self.protocol_version())
+            .field("resumed", &self.conn.resumed)
+            .field("server_name", &self.conn.sni)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<S> TlsStream<S> {
@@ -937,8 +1137,9 @@ struct Conn {
     server: bool,
     /// (Servers) the client's SNI.
     sni: Option<String>,
-    /// (Tests: what is left of the fixed randomness, for CBC's IVs.)
-    rand: Option<Vec<u8>>,
+    /// (Tests: what is left of the fixed randomness, for CBC's IVs; zero-sized
+    /// in non-test builds.)
+    rand: TestRand,
     /// (Clients with a session cache) the resumption master secret, the
     /// cache and the server's name, for the tickets that follow.
     res_master: Vec<u8>,
@@ -1001,7 +1202,7 @@ impl Conn {
             pending_read: None,
             server: false,
             sni: None,
-            rand: None,
+            rand: TestRand::none(),
             res_master: Vec::new(),
             cache: None,
             cache_key: String::new(),
@@ -1039,17 +1240,7 @@ impl Conn {
                     for _ in 0..pad {
                         pt.push((pad - 1) as u8);
                     }
-                    let iv = match &mut self.rand {
-                        Some(r) => {
-                            if r.len() < 16 {
-                                panic!("tls: test randomness used up");
-                            }
-                            let v = r[..16].to_vec();
-                            *r = r[16..].to_vec();
-                            v
-                        }
-                        None => random_bytes(16),
-                    };
+                    let iv = self.rand.next_bytes(16);
                     cbc_encrypt(c, iv.as_slice(), pt.as_mut_slice());
                     rec.push(kind);
                     rec.push(3);
@@ -1910,19 +2101,33 @@ struct SessionCache {
 }
 
 impl SessionCache {
+    fn new(cap: usize) -> SessionCache {
+        SessionCache {
+            cap,
+            list: Mutex::new(Vec::new()),
+        }
+    }
+
     fn get(&self, key: &str) -> Option<ClientSession> {
-        let list = self.list.lock().unwrap();
-        let mut found: Option<ClientSession> = None;
-        for e in list.iter() {
-            if e.0 == key {
-                found = Some(e.1.clone());
+        let mut list = self.list.lock().unwrap_or_else(|e| e.into_inner());
+        let mut found_idx: Option<usize> = None;
+        for i in 0..list.len() {
+            if list[i].0 == key {
+                found_idx = Some(i);
+                break;
             }
         }
-        found
+        if let Some(i) = found_idx {
+            let entry = list.remove(i);
+            let sess = entry.1.clone();
+            list.push(entry);
+            return Some(sess);
+        }
+        None
     }
 
     fn put(&self, key: &str, sess: ClientSession) {
-        let mut v = self.list.lock().unwrap();
+        let mut v = self.list.lock().unwrap_or_else(|e| e.into_inner());
         let mut i = 0;
         while i < v.len() {
             if v[i].0 == key {
@@ -1938,7 +2143,7 @@ impl SessionCache {
     }
 
     fn remove(&self, key: &str) {
-        let mut v = self.list.lock().unwrap();
+        let mut v = self.list.lock().unwrap_or_else(|e| e.into_inner());
         let mut i = 0;
         while i < v.len() {
             if v[i].0 == key {
@@ -2086,9 +2291,8 @@ struct Handshake {
     hello: Vec<u8>,
     /// TLS 1.2's suites offered.
     suites12: Vec<Suite12>,
-    /// (Tests: the randomness and how much is taken.)
-    rand: Option<Vec<u8>>,
-    rand_at: usize,
+    /// (Tests: the fixed randomness; zero-sized in non-test builds.)
+    rand: TestRand,
     /// The session offered for resumption.
     resume: Option<ClientSession>,
 }
@@ -2097,7 +2301,7 @@ impl Handshake {
     fn new(c: &TlsConnector, domain: &str) -> Handshake {
         // AES first when the CPU has instructions for it (as Go; always in
         // tests, whose ClientHello is fixed).
-        let aes_first = crypto::aes::has_hardware() || c.inner.b.test_rand.is_some();
+        let aes_first = crypto::aes::has_hardware() || c.inner.b.test.has_rand();
         let mut suites: Vec<Suite> = Vec::new();
         if !c.inner.v13 {
         } else if aes_first {
@@ -2114,18 +2318,7 @@ impl Handshake {
         } else {
             Vec::new()
         };
-        if let Some(only) = &c.inner.b.test_suites {
-            suites = suites
-                .iter()
-                .filter(|x: &&Suite| -> bool { only.contains(&x.id()) })
-                .map(|x: &Suite| -> Suite { *x })
-                .collect();
-            suites12 = suites12
-                .iter()
-                .filter(|x: &&Suite12| -> bool { only.contains(&x.id) })
-                .map(|x: &Suite12| -> Suite12 { *x })
-                .collect();
-        }
+        c.inner.b.test.filter_suites(&mut suites, &mut suites12);
         let mut h = Handshake {
             c: c.clone(),
             domain: domain.to_string(),
@@ -2136,8 +2329,7 @@ impl Handshake {
             transcript: Vec::new(),
             hello: Vec::new(),
             suites12,
-            rand: c.inner.b.test_rand.clone(),
-            rand_at: 0,
+            rand: c.inner.b.test.make_rand(),
             resume: None,
         };
         // A cached session for this name, if its suite is offered and not
@@ -2172,16 +2364,7 @@ impl Handshake {
     }
 
     fn random_bytes(&mut self, n: usize) -> Vec<u8> {
-        match &self.rand {
-            None => random_bytes(n),
-            Some(r) => {
-                if self.rand_at + n > r.len() {
-                    panic!("tls: test randomness used up");
-                }
-                self.rand_at += n;
-                r[self.rand_at - n..self.rand_at].to_vec()
-            }
-        }
+        self.rand.next_bytes(n)
     }
 
     // A new key share for group.
@@ -2377,10 +2560,10 @@ impl Handshake {
         s: &mut S,
     ) -> Result<(), Error> {
         let mut x25519_test = false;
-        match &self.c.inner.b.test_hello {
+        match self.c.inner.b.test.hello() {
             Some((hello, private)) => {
                 self.hello = hello.clone();
-                self.share = KeyShare::X25519(private.clone());
+                self.share = KeyShare::X25519(private);
                 x25519_test = true;
                 // (The trace's session ID, for its echo.)
                 let mut m = Msg::new(&hello[4..]);
@@ -2730,7 +2913,7 @@ impl Handshake {
                 return Ok(id);
             }
         }
-        if self.c.inner.b.test_hello.is_some() && Suite::of(id).is_some() {
+        if self.c.inner.b.test.has_hello() && Suite::of(id).is_some() {
             return Ok(id);
         }
         Err(Error::new("tls: server chose an unconfigured cipher suite"))
@@ -3408,12 +3591,7 @@ impl Handshake {
             server_random.as_slice(),
         );
         // (Tests: the rest of the randomness is the records' (CBC's IVs).)
-        if let Some(t) = &self.rand {
-            let rest = t[self.rand_at..].to_vec();
-            let tlen = t.len();
-            conn.rand = Some(rest);
-            self.rand_at = tlen;
-        }
+        self.rand.drain_into(&mut conn.rand);
         conn.write_record_async(s, CHANGE_CIPHER_SPEC, &[1])
             .await
             .map_err(io_err)?;
@@ -3551,12 +3729,7 @@ impl Handshake {
             ));
         }
         self.transcript.extend_from_slice(sf.as_slice());
-        if let Some(t) = &self.rand {
-            let rest = t[self.rand_at..].to_vec();
-            let tlen = t.len();
-            conn.rand = Some(rest);
-            self.rand_at = tlen;
-        }
+        self.rand.drain_into(&mut conn.rand);
         conn.write_record_async(s, CHANGE_CIPHER_SPEC, &[1])
             .await
             .map_err(io_err)?;
@@ -3800,6 +3973,20 @@ pub struct Identity {
     key: x509::PrivateKey,
 }
 
+impl Debug for Identity {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        let subject = if self.certs.is_empty() {
+            ""
+        } else {
+            self.certs[0].subject().common_name()
+        };
+        f.debug_struct("Identity")
+            .field("certificates", &self.certs.len())
+            .field("subject", &subject)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Identity {
     /// The chain of PEM text (the leaf first) and its key, PEM: PKCS#8 as
     /// native-tls ("PRIVATE KEY"), or PKCS#1 or SEC 1 ("RSA PRIVATE KEY",
@@ -3855,6 +4042,19 @@ pub struct TlsAcceptorBuilder {
     client_cas: Vec<Certificate>,
 }
 
+impl Debug for TlsAcceptorBuilder {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_struct("TlsAcceptorBuilder")
+            .field("identity", &self.identity)
+            .field("alpn", &self.alpn)
+            .field("min_protocol_version", &self.min)
+            .field("max_protocol_version", &self.max)
+            .field("client_auth", &self.client_auth)
+            .field("client_cas", &self.client_cas.len())
+            .finish()
+    }
+}
+
 impl TlsAcceptorBuilder {
     /// The oldest version to accept (`None`: the default, TLS 1.2).
     pub fn min_protocol_version(&mut self, p: Option<Protocol>) -> &mut TlsAcceptorBuilder {
@@ -3870,6 +4070,9 @@ impl TlsAcceptorBuilder {
 
     /// The application protocols the server speaks (ALPN), most preferred
     /// first: a client offering only other protocols is refused.
+    ///
+    /// Each protocol name must be 1 to 255 bytes long (validated by
+    /// [`TlsAcceptorBuilder::build`]).
     pub fn alpn_protocols(&mut self, protocols: &[&str]) -> &mut TlsAcceptorBuilder {
         self.alpn = protocols
             .iter()
@@ -3896,8 +4099,10 @@ impl TlsAcceptorBuilder {
     /// # Errors
     ///
     /// An [`Error`] if the newest version allowed is older than TLS 1.2,
-    /// or the versions allowed leave none.
+    /// the versions allowed leave none, or any configured ALPN protocol name
+    /// is empty or exceeds 255 bytes.
     pub fn build(&self) -> Result<TlsAcceptor, Error> {
+        validate_alpns(self.alpn.as_slice())?;
         let v13 = match self.max {
             None | Some(Protocol::Tlsv13) => true,
             Some(Protocol::Tlsv12) => false,
@@ -3942,6 +4147,17 @@ pub struct TlsAcceptor {
     inner: Arc<AcceptorInner>,
 }
 
+impl Debug for TlsAcceptor {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        f.debug_struct("TlsAcceptor")
+            .field("v12", &self.inner.v12)
+            .field("v13", &self.inner.v13)
+            .field("alpn", &self.inner.b.alpn)
+            .field("client_auth", &self.inner.b.client_auth)
+            .finish_non_exhaustive()
+    }
+}
+
 impl TlsAcceptor {
     /// Makes an acceptor with the defaults that presents `identity`.
     pub fn new(identity: Identity) -> Result<TlsAcceptor, Error> {
@@ -3969,10 +4185,13 @@ impl TlsAcceptor {
             return self.clone();
         }
         let mut inner = (*self.inner).clone();
-        inner.b.alpn = protocols
-            .iter()
-            .map(|p: &&str| -> String { p.to_string() })
-            .collect();
+        let mut alpn: Vec<String> = Vec::new();
+        for p in protocols.iter() {
+            if !p.is_empty() && p.len() <= 255 {
+                alpn.push(p.to_string());
+            }
+        }
+        inner.b.alpn = alpn;
         TlsAcceptor {
             inner: Arc::new(inner),
         }
@@ -4110,7 +4329,11 @@ fn parse_client_hello(msg: &[u8]) -> Result<ClientHello, Error> {
         } else if e.0 == 16 {
             let mut list = Msg::new(x.vec16()?.as_slice());
             while list.left() > 0 {
-                ch.alpn.push(list.vec8()?);
+                let p = list.vec8()?;
+                if p.is_empty() {
+                    return Err(decode_error());
+                }
+                ch.alpn.push(p);
             }
         } else if e.0 == 23 {
             ch.ems = true;
@@ -5235,6 +5458,7 @@ fn pick_scheme(key: &x509::PrivateKey, offered: &[u16], tls13: bool) -> Option<u
 // signed's signature by key under scheme.
 fn sign_with(key: &x509::PrivateKey, scheme: u16, signed: &[u8]) -> Result<Vec<u8>, Error> {
     let fail = |_e: crypto::rsa::Error| -> Error { Error::with_alert("tls: signing failed", 80) };
+    let ec_fail = |_e: crypto::ec::Error| -> Error { Error::with_alert("tls: signing failed", 80) };
     match key {
         x509::PrivateKey::P256(k) => {
             let h = if scheme == 0x0503 {
@@ -5242,7 +5466,7 @@ fn sign_with(key: &x509::PrivateKey, scheme: u16, signed: &[u8]) -> Result<Vec<u
             } else {
                 Sha256::digest(signed)
             };
-            Ok(k.sign_prehash(h.as_slice()).unwrap().to_der())
+            Ok(k.sign_prehash(h.as_slice()).map_err(ec_fail)?.to_der())
         }
         x509::PrivateKey::P384(k) => {
             let h = if scheme == 0x0403 {
@@ -5250,7 +5474,7 @@ fn sign_with(key: &x509::PrivateKey, scheme: u16, signed: &[u8]) -> Result<Vec<u
             } else {
                 Sha384::digest(signed)
             };
-            Ok(k.sign_prehash(h.as_slice()).unwrap().to_der())
+            Ok(k.sign_prehash(h.as_slice()).map_err(ec_fail)?.to_der())
         }
         x509::PrivateKey::Rsa(k) => {
             if scheme == 0x0804 {
@@ -5375,10 +5599,13 @@ mod tests {
         io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
         net::{TcpListener, TcpStream},
         pin::Pin,
-        task::{self, Context, Poll, block_on},
+        task::{self, Context, Poll},
     };
 
-    use super::{Certificate, Identity, Protocol, TlsAcceptor, TlsConnector, TlsConnectorBuilder};
+    use super::{
+        Certificate, ClientSession, Identity, Protocol, SessionCache, TlsAcceptor, TlsConnector,
+        TlsConnectorBuilder,
+    };
 
     fn hex_decode(s: &str) -> Vec<u8> {
         let b = s.as_bytes();
@@ -5486,103 +5713,99 @@ mod tests {
     }
 
     #[test]
-    fn rfc8448_simple_1rtt() {
-        block_on(async {
-            for yielding in [false, true].iter() {
-                let hello = h(&CLIENT_HELLO_RECORD)[5..].to_vec();
-                let mut input = h(&SERVER_HELLO_RECORD);
-                input.extend_from_slice(h(&SERVER_HANDSHAKE_RECORD).as_slice());
-                input.extend_from_slice(h(&SERVER_TICKET_RECORD).as_slice());
-                input.extend_from_slice(h(&SERVER_DATA_RECORD).as_slice());
-                input.extend_from_slice(h(&SERVER_ALERT_RECORD).as_slice());
-                let pipe = if *yielding {
-                    Pipe::yielding(input)
-                } else {
-                    Pipe::new(input)
-                };
-                let c = TlsConnector::builder()
-                    .danger_accept_invalid_certs(true)
-                    .test_client_hello(hello, h(&CLIENT_PRIVATE))
-                    .build()
-                    .unwrap();
-                let mut tls = c.connect("server", pipe).await.unwrap();
-                let mut want = h(&CLIENT_HELLO_RECORD);
-                want.extend_from_slice(h(&CLIENT_FINISHED_RECORD).as_slice());
-                assert!(tls.get_ref().output == want);
-                assert_eq!(tls.peer_certificates().len(), 1);
-                assert_eq!(tls.protocol_version(), Protocol::Tlsv13);
-                // The client's data: 50 bytes 00..31.
-                let mut data: Vec<u8> = Vec::new();
-                for i in 0u8..50 {
-                    data.push(i);
-                }
-                tls.write_all(data.as_slice()).await.unwrap();
-                if *yielding {
-                    tls.flush().await.unwrap();
-                }
-                want.extend_from_slice(h(&CLIENT_DATA_RECORD).as_slice());
-                assert!(tls.get_ref().output == want);
-                // The server's (after its NewSessionTicket), the same bytes.
-                let mut got = [0u8; 50];
-                tls.read_exact(&mut got).await.unwrap();
-                assert!(got.to_vec() == data);
-                tls.shutdown().await.unwrap();
-                want.extend_from_slice(h(&CLIENT_ALERT_RECORD).as_slice());
-                assert!(tls.get_ref().output == want);
-                // The server's close_notify: the end.
-                let mut rest: Vec<u8> = Vec::new();
-                assert_eq!(tls.read_to_end(&mut rest).await.unwrap(), 0);
+    async fn rfc8448_simple_1rtt() {
+        for yielding in [false, true].iter() {
+            let hello = h(&CLIENT_HELLO_RECORD)[5..].to_vec();
+            let mut input = h(&SERVER_HELLO_RECORD);
+            input.extend_from_slice(h(&SERVER_HANDSHAKE_RECORD).as_slice());
+            input.extend_from_slice(h(&SERVER_TICKET_RECORD).as_slice());
+            input.extend_from_slice(h(&SERVER_DATA_RECORD).as_slice());
+            input.extend_from_slice(h(&SERVER_ALERT_RECORD).as_slice());
+            let pipe = if *yielding {
+                Pipe::yielding(input)
+            } else {
+                Pipe::new(input)
+            };
+            let c = TlsConnector::builder()
+                .danger_accept_invalid_certs(true)
+                .test_client_hello(hello, h(&CLIENT_PRIVATE))
+                .build()
+                .unwrap();
+            let mut tls = c.connect("server", pipe).await.unwrap();
+            let mut want = h(&CLIENT_HELLO_RECORD);
+            want.extend_from_slice(h(&CLIENT_FINISHED_RECORD).as_slice());
+            assert!(tls.get_ref().output == want);
+            assert_eq!(tls.peer_certificates().len(), 1);
+            assert_eq!(tls.protocol_version(), Protocol::Tlsv13);
+            // The client's data: 50 bytes 00..31.
+            let mut data: Vec<u8> = Vec::new();
+            for i in 0u8..50 {
+                data.push(i);
             }
-        });
+            tls.write_all(data.as_slice()).await.unwrap();
+            if *yielding {
+                tls.flush().await.unwrap();
+            }
+            want.extend_from_slice(h(&CLIENT_DATA_RECORD).as_slice());
+            assert!(tls.get_ref().output == want);
+            // The server's (after its NewSessionTicket), the same bytes.
+            let mut got = [0u8; 50];
+            tls.read_exact(&mut got).await.unwrap();
+            assert!(got.to_vec() == data);
+            tls.shutdown().await.unwrap();
+            want.extend_from_slice(h(&CLIENT_ALERT_RECORD).as_slice());
+            assert!(tls.get_ref().output == want);
+            // The server's close_notify: the end.
+            let mut rest: Vec<u8> = Vec::new();
+            assert_eq!(tls.read_to_end(&mut rest).await.unwrap(), 0);
+        }
     }
 
     #[test]
-    fn tampered_records_fail() {
-        block_on(async {
-            let hello = h(&CLIENT_HELLO_RECORD)[5..].to_vec();
-            // A flipped bit in the server's encrypted handshake.
-            let mut bad = h(&SERVER_HANDSHAKE_RECORD);
-            bad[100] = bad[100] ^ 1;
-            let mut input = h(&SERVER_HELLO_RECORD);
-            input.extend_from_slice(bad.as_slice());
-            let pipe = Pipe::new(input);
-            let c = TlsConnector::builder()
-                .danger_accept_invalid_certs(true)
-                .test_client_hello(hello.clone(), h(&CLIENT_PRIVATE))
-                .build()
-                .unwrap();
-            match c.connect("server", pipe).await {
-                Ok(_) => panic!("accepted a bad record"),
-                Err(e) => assert_eq!(e.to_string(), "tls: bad record MAC".to_string()),
-            }
-            // Another X25519 key: another secret, the record does not decrypt.
-            let mut key = h(&CLIENT_PRIVATE);
-            key[0] = key[0] ^ 8;
-            let mut input2 = h(&SERVER_HELLO_RECORD);
-            input2.extend_from_slice(h(&SERVER_HANDSHAKE_RECORD).as_slice());
-            let pipe2 = Pipe::new(input2);
-            let c2 = TlsConnector::builder()
-                .danger_accept_invalid_certs(true)
-                .test_client_hello(hello, key)
-                .build()
-                .unwrap();
-            assert!(c2.connect("server", pipe2).await.is_err());
-            // The trace's certificate (self-signed) is not trusted by default.
-            let pipe3 = Pipe::new({
-                let mut v = h(&SERVER_HELLO_RECORD);
-                v.extend_from_slice(h(&SERVER_HANDSHAKE_RECORD).as_slice());
-                v
-            });
-            let c3 = TlsConnector::builder()
-                .disable_built_in_roots(true)
-                .test_client_hello(h(&CLIENT_HELLO_RECORD)[5..].to_vec(), h(&CLIENT_PRIVATE))
-                .build()
-                .unwrap();
-            match c3.connect("server", pipe3).await {
-                Ok(_) => panic!("accepted an untrusted certificate"),
-                Err(e) => assert!(e.certificate_error().is_some()),
-            }
+    async fn tampered_records_fail() {
+        let hello = h(&CLIENT_HELLO_RECORD)[5..].to_vec();
+        // A flipped bit in the server's encrypted handshake.
+        let mut bad = h(&SERVER_HANDSHAKE_RECORD);
+        bad[100] = bad[100] ^ 1;
+        let mut input = h(&SERVER_HELLO_RECORD);
+        input.extend_from_slice(bad.as_slice());
+        let pipe = Pipe::new(input);
+        let c = TlsConnector::builder()
+            .danger_accept_invalid_certs(true)
+            .test_client_hello(hello.clone(), h(&CLIENT_PRIVATE))
+            .build()
+            .unwrap();
+        match c.connect("server", pipe).await {
+            Ok(_) => panic!("accepted a bad record"),
+            Err(e) => assert_eq!(e.to_string(), "tls: bad record MAC".to_string()),
+        }
+        // Another X25519 key: another secret, the record does not decrypt.
+        let mut key = h(&CLIENT_PRIVATE);
+        key[0] = key[0] ^ 8;
+        let mut input2 = h(&SERVER_HELLO_RECORD);
+        input2.extend_from_slice(h(&SERVER_HANDSHAKE_RECORD).as_slice());
+        let pipe2 = Pipe::new(input2);
+        let c2 = TlsConnector::builder()
+            .danger_accept_invalid_certs(true)
+            .test_client_hello(hello, key)
+            .build()
+            .unwrap();
+        assert!(c2.connect("server", pipe2).await.is_err());
+        // The trace's certificate (self-signed) is not trusted by default.
+        let pipe3 = Pipe::new({
+            let mut v = h(&SERVER_HELLO_RECORD);
+            v.extend_from_slice(h(&SERVER_HANDSHAKE_RECORD).as_slice());
+            v
         });
+        let c3 = TlsConnector::builder()
+            .disable_built_in_roots(true)
+            .test_client_hello(h(&CLIENT_HELLO_RECORD)[5..].to_vec(), h(&CLIENT_PRIVATE))
+            .build()
+            .unwrap();
+        match c3.connect("server", pipe3).await {
+            Ok(_) => panic!("accepted an untrusted certificate"),
+            Err(e) => assert!(e.certificate_error().is_some()),
+        }
     }
 
     // Handshakes recorded with Go 1.26's crypto/tls servers (the constants
@@ -5632,42 +5855,40 @@ mod tests {
     }
 
     #[test]
-    fn go_servers() {
-        block_on(async {
-            replay("TLS12_ECDSA_AES128", &TLS12_ECDSA_AES128, false).await;
-            replay("TLS12_RSA_AES256", &TLS12_RSA_AES256, false).await;
-            replay("TLS12_CHACHA_P384", &TLS12_CHACHA_P384, false).await;
-            replay("TLS12_CLIENT_CERT_P256", &TLS12_CLIENT_CERT_P256, true).await;
-            replay("TLS13_HRR_P256", &TLS13_HRR_P256, false).await;
-            replay("TLS13_CLIENT_CERT", &TLS13_CLIENT_CERT, false).await;
-            replay("TLS12_CBC_ECDSA", &TLS12_CBC_ECDSA, false).await;
-            replay("TLS12_CBC_RSA", &TLS12_CBC_RSA, false).await;
-            // TLS 1.3 only: a TLS 1.2 server's hello is refused.
-            let pipe = Pipe::new(hex_decode(TLS12_ECDSA_AES128[1]));
-            let c = TlsConnector::builder()
-                .danger_accept_invalid_certs(true)
-                .min_protocol_version(Some(Protocol::Tlsv13))
-                .test_randomness(randomness())
-                .build()
-                .unwrap();
-            assert!(c.connect("localhost", pipe).await.is_err());
-            // A tampered ServerKeyExchange signature.
-            let mut bad = hex_decode(TLS12_ECDSA_AES128[1]);
-            // (The ServerKeyExchange: its header, the X25519 share, the scheme;
-            // byte 80 is in the signature.)
-            let at = find(bad.as_slice(), &[0x0c, 0x00]).unwrap();
-            bad[at + 80] = bad[at + 80] ^ 1;
-            let pipe2 = Pipe::new(bad);
-            let c2 = TlsConnector::builder()
-                .danger_accept_invalid_certs(true)
-                .test_randomness(randomness())
-                .build()
-                .unwrap();
-            match c2.connect("localhost", pipe2).await {
-                Ok(_) => panic!("accepted a bad signature"),
-                Err(e) => assert!(e.to_string().contains("tls: invalid signature")),
-            }
-        });
+    async fn go_servers() {
+        replay("TLS12_ECDSA_AES128", &TLS12_ECDSA_AES128, false).await;
+        replay("TLS12_RSA_AES256", &TLS12_RSA_AES256, false).await;
+        replay("TLS12_CHACHA_P384", &TLS12_CHACHA_P384, false).await;
+        replay("TLS12_CLIENT_CERT_P256", &TLS12_CLIENT_CERT_P256, true).await;
+        replay("TLS13_HRR_P256", &TLS13_HRR_P256, false).await;
+        replay("TLS13_CLIENT_CERT", &TLS13_CLIENT_CERT, false).await;
+        replay("TLS12_CBC_ECDSA", &TLS12_CBC_ECDSA, false).await;
+        replay("TLS12_CBC_RSA", &TLS12_CBC_RSA, false).await;
+        // TLS 1.3 only: a TLS 1.2 server's hello is refused.
+        let pipe = Pipe::new(hex_decode(TLS12_ECDSA_AES128[1]));
+        let c = TlsConnector::builder()
+            .danger_accept_invalid_certs(true)
+            .min_protocol_version(Some(Protocol::Tlsv13))
+            .test_randomness(randomness())
+            .build()
+            .unwrap();
+        assert!(c.connect("localhost", pipe).await.is_err());
+        // A tampered ServerKeyExchange signature.
+        let mut bad = hex_decode(TLS12_ECDSA_AES128[1]);
+        // (The ServerKeyExchange: its header, the X25519 share, the scheme;
+        // byte 80 is in the signature.)
+        let at = find(bad.as_slice(), &[0x0c, 0x00]).unwrap();
+        bad[at + 80] = bad[at + 80] ^ 1;
+        let pipe2 = Pipe::new(bad);
+        let c2 = TlsConnector::builder()
+            .danger_accept_invalid_certs(true)
+            .test_randomness(randomness())
+            .build()
+            .unwrap();
+        match c2.connect("localhost", pipe2).await {
+            Ok(_) => panic!("accepted a bad signature"),
+            Err(e) => assert!(e.to_string().contains("tls: invalid signature")),
+        }
     }
 
     // Where pat first occurs in b.
@@ -5909,45 +6130,139 @@ mod tests {
     }
 
     #[test]
-    fn versions_and_suites() {
-        block_on(async {
-            let ids = [
-                (identity(EC256_PEM, EC256_KEY), true),
-                (identity(EC384_PEM, EC384_KEY), true),
-                (identity(RSA_PEM, RSA_KEY), false),
-            ];
-            for (id, ecdsa) in ids.iter() {
-                let port = server(TlsAcceptor::new(id.clone()).unwrap()).await;
-                // TLS 1.3, each suite.
-                for suite in [0x1301u16, 0x1302, 0x1303].iter() {
-                    let mut b = TlsConnector::builder();
-                    b.min_protocol_version(Some(Protocol::Tlsv13))
-                        .test_cipher_suites(&[*suite]);
-                    assert_eq!(fetch(&mut b, port, "localhost", 40000).await.unwrap(), "localhost - -".to_string());
-                }
-                // TLS 1.2, each suite of the key's kind.
-                let suites: [u16; 5] = if *ecdsa {
-                    [0xc02b, 0xc02c, 0xcca9, 0xc009, 0xc00a]
-                } else {
-                    [0xc02f, 0xc030, 0xcca8, 0xc013, 0xc014]
-                };
-                for suite in suites.iter() {
-                    let mut b = TlsConnector::builder();
-                    b.max_protocol_version(Some(Protocol::Tlsv12))
-                        .test_cipher_suites(&[*suite]);
-                    assert_eq!(fetch(&mut b, port, "localhost", 40000).await.unwrap(), "localhost - -".to_string());
-                }
-                // By IP address: no SNI.
-                assert_eq!(fetch(&mut TlsConnector::builder(), port, "127.0.0.1", 10)
-                        .await
-                        .unwrap(), "- - -".to_string());
-                // Another name.
-                assert!(fetch(&mut TlsConnector::builder(), port, "example.com", 10)
-                        .await
-                        .unwrap_err()
-                        .contains("not example.com"));
+    async fn versions_and_suites() {
+        let ids = [
+            (identity(EC256_PEM, EC256_KEY), true),
+            (identity(EC384_PEM, EC384_KEY), true),
+            (identity(RSA_PEM, RSA_KEY), false),
+        ];
+        for (id, ecdsa) in ids.iter() {
+            let port = server(TlsAcceptor::new(id.clone()).unwrap()).await;
+            // TLS 1.3, each suite.
+            for suite in [0x1301u16, 0x1302, 0x1303].iter() {
+                let mut b = TlsConnector::builder();
+                b.min_protocol_version(Some(Protocol::Tlsv13))
+                    .test_cipher_suites(&[*suite]);
+                assert_eq!(
+                    fetch(&mut b, port, "localhost", 40000).await.unwrap(),
+                    "localhost - -".to_string()
+                );
             }
-        });
+            // TLS 1.2, each suite of the key's kind.
+            let suites: [u16; 5] = if *ecdsa {
+                [0xc02b, 0xc02c, 0xcca9, 0xc009, 0xc00a]
+            } else {
+                [0xc02f, 0xc030, 0xcca8, 0xc013, 0xc014]
+            };
+            for suite in suites.iter() {
+                let mut b = TlsConnector::builder();
+                b.max_protocol_version(Some(Protocol::Tlsv12))
+                    .test_cipher_suites(&[*suite]);
+                assert_eq!(
+                    fetch(&mut b, port, "localhost", 40000).await.unwrap(),
+                    "localhost - -".to_string()
+                );
+            }
+            // By IP address: no SNI.
+            assert_eq!(
+                fetch(&mut TlsConnector::builder(), port, "127.0.0.1", 10)
+                    .await
+                    .unwrap(),
+                "- - -".to_string()
+            );
+            // Another name.
+            assert!(
+                fetch(&mut TlsConnector::builder(), port, "example.com", 10)
+                    .await
+                    .unwrap_err()
+                    .contains("not example.com")
+            );
+        }
+    }
+
+    #[test]
+    fn session_cache_lru_eviction() {
+        let make_sess = |id: u32| -> ClientSession {
+            ClientSession {
+                version: 0x0304,
+                ems: false,
+                suite: 0x1301,
+                psk: vec![id as u8; 32],
+                ticket: vec![id as u8; 16],
+                age_add: id,
+                received_ms: 0,
+                lifetime: 3600,
+                certs: Vec::new(),
+            }
+        };
+        let cache = SessionCache::new(2);
+        cache.put("a.example", make_sess(1));
+        cache.put("b.example", make_sess(2));
+        // Accessing "a.example" marks it most recently used, so "b.example"
+        // becomes the least recently used entry.
+        assert_eq!(cache.get("a.example").unwrap().age_add, 1);
+        cache.put("c.example", make_sess(3));
+        assert!(cache.get("b.example").is_none());
+        assert_eq!(cache.get("a.example").unwrap().age_add, 1);
+        assert_eq!(cache.get("c.example").unwrap().age_add, 3);
+        cache.remove("a.example");
+        assert!(cache.get("a.example").is_none());
+    }
+
+    #[test]
+    fn alpn_validation() {
+        assert!(TlsConnector::builder().request_alpns(&[""]).build().is_err());
+        let ok_max = "a".repeat(255);
+        let too_long = "a".repeat(256);
+        assert!(
+            TlsConnector::builder()
+                .request_alpns(&[ok_max.as_str()])
+                .build()
+                .is_ok()
+        );
+        assert!(
+            TlsConnector::builder()
+                .request_alpns(&[too_long.as_str()])
+                .build()
+                .is_err()
+        );
+
+        let id = identity(EC256_PEM, EC256_KEY);
+        assert!(
+            TlsAcceptor::builder(id.clone())
+                .alpn_protocols(&[""])
+                .build()
+                .is_err()
+        );
+        assert!(
+            TlsAcceptor::builder(id.clone())
+                .alpn_protocols(&[ok_max.as_str()])
+                .build()
+                .is_ok()
+        );
+        assert!(
+            TlsAcceptor::builder(id)
+                .alpn_protocols(&[too_long.as_str()])
+                .build()
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn debug_formatting() {
+        let mut cb = TlsConnector::builder();
+        cb.request_alpns(&["h2"]);
+        assert!(format!("{:?}", cb).contains("TlsConnectorBuilder"));
+        let conn = cb.build().unwrap();
+        assert!(format!("{:?}", conn).contains("TlsConnector"));
+
+        let id = identity(EC256_PEM, EC256_KEY);
+        assert!(format!("{:?}", id).contains("Identity"));
+        let mut ab = TlsAcceptor::builder(id);
+        ab.alpn_protocols(&["h2"]);
+        assert!(format!("{:?}", ab).contains("TlsAcceptorBuilder"));
+        let acc = ab.build().unwrap();
+        assert!(format!("{:?}", acc).contains("TlsAcceptor"));
     }
 
     const ROOT: &str = "-----BEGIN CERTIFICATE-----

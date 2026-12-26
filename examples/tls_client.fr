@@ -1,0 +1,52 @@
+//! Connects to an HTTPS host over TLS 1.3/1.2 and sends an HTTP/1.0 HEAD request.
+//!
+//! Usage:
+//!   fero run --example tls_client -- example.com
+
+use std::{
+    env,
+    io::{self, AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+};
+
+use tls::TlsConnector;
+
+async fn main() -> io::Result<()> {
+    let mut args = env::args();
+    let _ = args.next();
+    let host = args.next().unwrap_or_else(|| "example.com".to_string());
+
+    let mut builder = TlsConnector::builder();
+    builder.request_alpns(&["http/1.1"]).session_cache(16);
+    let connector = builder.build()?;
+
+    let stream = TcpStream::connect((host.as_str(), 443u16)).await?;
+    let mut tls = connector.connect(host.as_str(), stream).await?;
+
+    let alpn = tls.alpn_protocol().map_or_else(
+        || "-".to_string(),
+        |p| String::from_utf8_lossy(p).into_owned(),
+    );
+    println!(
+        "Connected to {} ({:?}, alpn={})",
+        host,
+        tls.protocol_version(),
+        alpn
+    );
+
+    let req = format!("HEAD / HTTP/1.0\r\nHost: {}\r\n\r\n", host);
+    tls.write_all(req.as_bytes()).await?;
+    tls.flush().await?;
+
+    let mut resp: Vec<u8> = Vec::new();
+    tls.read_to_end(&mut resp).await?;
+    let end = resp
+        .iter()
+        .position(|b: &u8| -> bool { *b == b'\n' })
+        .unwrap_or_else(|| resp.len());
+    let first_line = String::from_utf8_lossy(&resp[..end]);
+    println!("Response: {}", first_line.trim());
+
+    let _ = tls.shutdown().await;
+    Ok(())
+}

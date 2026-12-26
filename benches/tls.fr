@@ -1,0 +1,241 @@
+use std::{
+    bench::{Bencher, black_box},
+    cmp, future,
+    io::{self, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll, Waker, block_on},
+};
+
+use tls::{Certificate, Identity, Protocol, TlsAcceptor, TlsConnector, TlsStream};
+
+struct HalfBuf {
+    data: Vec<u8>,
+    pos: usize,
+    closed: bool,
+    reader: Option<Waker>,
+}
+
+struct Duplex {
+    rx: Arc<Mutex<HalfBuf>>,
+    tx: Arc<Mutex<HalfBuf>>,
+}
+
+fn duplex_pair() -> (Duplex, Duplex) {
+    let a = Arc::new(Mutex::new(HalfBuf {
+        data: Vec::new(),
+        pos: 0,
+        closed: false,
+        reader: None,
+    }));
+    let b = Arc::new(Mutex::new(HalfBuf {
+        data: Vec::new(),
+        pos: 0,
+        closed: false,
+        reader: None,
+    }));
+    (
+        Duplex {
+            rx: a.clone(),
+            tx: b.clone(),
+        },
+        Duplex { rx: b, tx: a },
+    )
+}
+
+impl Drop for Duplex {
+    fn drop(&mut self) {
+        let mut g = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        g.closed = true;
+        if let Some(w) = g.reader.take() {
+            w.wake();
+        }
+    }
+}
+
+impl AsyncRead for Duplex {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context,
+        buf: &mut ReadBuf,
+    ) -> Poll<io::Result<()>> {
+        let mut g = self.rx.lock().unwrap_or_else(|e| e.into_inner());
+        if g.pos < g.data.len() {
+            let avail = g.data.len() - g.pos;
+            let n = cmp::min(buf.remaining(), avail);
+            buf.put_slice(&g.data[g.pos..g.pos + n]);
+            g.pos += n;
+            if g.pos == g.data.len() {
+                g.data.clear();
+                g.pos = 0;
+            }
+            return Poll::Ready(Ok(()));
+        }
+        if g.closed {
+            return Poll::Ready(Ok(()));
+        }
+        g.reader = Some(cx.waker().clone());
+        Poll::Pending
+    }
+}
+
+impl AsyncWrite for Duplex {
+    fn poll_write(self: Pin<&mut Self>, _cx: &mut Context, buf: &[u8]) -> Poll<io::Result<usize>> {
+        let mut g = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        if g.closed {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "duplex closed",
+            )));
+        }
+        g.data.extend_from_slice(buf);
+        if let Some(w) = g.reader.take() {
+            w.wake();
+        }
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context) -> Poll<io::Result<()>> {
+        let mut g = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        g.closed = true;
+        if let Some(w) = g.reader.take() {
+            w.wake();
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+fn make_pair_configs(max_ver: Option<Protocol>, cache_cap: usize) -> (TlsConnector, TlsAcceptor) {
+    let root = Certificate::from_pem(ROOT.as_bytes()).unwrap();
+    let id = Identity::from_pkcs8(EC256_PEM.as_bytes(), EC256_KEY.as_bytes()).unwrap();
+    let mut ab = TlsAcceptor::builder(id);
+    ab.max_protocol_version(max_ver);
+    let acceptor = ab.build().unwrap();
+    let mut cb = TlsConnector::builder();
+    cb.add_root_certificate(root)
+        .disable_built_in_roots(true)
+        .max_protocol_version(max_ver)
+        .session_cache(cache_cap);
+    let connector = cb.build().unwrap();
+    (connector, acceptor)
+}
+
+fn handshake(
+    connector: &TlsConnector,
+    acceptor: &TlsAcceptor,
+) -> (TlsStream<Duplex>, TlsStream<Duplex>) {
+    let (c_io, s_io) = duplex_pair();
+    let (c_res, s_res) = block_on(async {
+        future::join(connector.connect("localhost", c_io), acceptor.accept(s_io)).await
+    });
+    (c_res.unwrap(), s_res.unwrap())
+}
+
+#[bench]
+fn tls13_handshake_ecdsa_p256(b: &mut Bencher) {
+    let (connector, acceptor) = make_pair_configs(None, 0);
+    b.iter(|| {
+        let (c, _s) = handshake(&connector, &acceptor);
+        black_box(c.protocol_version())
+    });
+}
+
+#[bench]
+fn tls13_handshake_resumed(b: &mut Bencher) {
+    let (connector, acceptor) = make_pair_configs(None, 8);
+    // Complete one full handshake and read so the client caches the server's
+    // NewSessionTicket before timing resumed handshakes.
+    let (mut c, mut s) = handshake(&connector, &acceptor);
+    block_on(async {
+        let _ = future::join(
+            async {
+                let mut tmp = [0u8; 1];
+                let _ = c.read(&mut tmp).await;
+            },
+            async {
+                let _ = s.write_all(b"x").await;
+                let _ = s.shutdown().await;
+            },
+        )
+        .await;
+    });
+    let (check_c, _check_s) = handshake(&connector, &acceptor);
+    assert!(check_c.did_resume());
+
+    b.iter(|| {
+        let (c2, _s2) = handshake(&connector, &acceptor);
+        black_box(c2.did_resume())
+    });
+}
+
+#[bench]
+fn tls13_record_roundtrip_16k(b: &mut Bencher) {
+    let (connector, acceptor) = make_pair_configs(None, 0);
+    let (mut client, mut server) = handshake(&connector, &acceptor);
+    let mut payload: Vec<u8> = Vec::new();
+    payload.resize(16384, 0x42);
+    let mut recv: Vec<u8> = Vec::new();
+    recv.resize(16384, 0);
+    b.set_bytes(payload.len() as u64);
+    b.iter(|| {
+        block_on(async {
+            client.write_all(payload.as_slice()).await.unwrap();
+            client.flush().await.unwrap();
+            server.read_exact(recv.as_mut_slice()).await.unwrap();
+        });
+        black_box(recv[0])
+    });
+}
+
+#[bench]
+fn tls12_record_roundtrip_16k(b: &mut Bencher) {
+    let (connector, acceptor) = make_pair_configs(Some(Protocol::Tlsv12), 0);
+    let (mut client, mut server) = handshake(&connector, &acceptor);
+    let mut payload: Vec<u8> = Vec::new();
+    payload.resize(16384, 0x42);
+    let mut recv: Vec<u8> = Vec::new();
+    recv.resize(16384, 0);
+    b.set_bytes(payload.len() as u64);
+    b.iter(|| {
+        block_on(async {
+            client.write_all(payload.as_slice()).await.unwrap();
+            client.flush().await.unwrap();
+            server.read_exact(recv.as_mut_slice()).await.unwrap();
+        });
+        black_box(recv[0])
+    });
+}
+
+const ROOT: &str = "-----BEGIN CERTIFICATE-----
+MIIBojCCASigAwIBAgIBATAKBggqhkjOPQQDAzAZMRcwFQYDVQQDEw5uYXZpIHRl
+c3Qgcm9vdDAgFw0yNjExMjQxNTM2MDFaGA8yMTI2MTAzMTE2MzYwMVowGTEXMBUG
+A1UEAxMObmF2aSB0ZXN0IHJvb3QwdjAQBgcqhkjOPQIBBgUrgQQAIgNiAATvFeSS
+IJbf4zQN6hRvpLGrFl1hdfaNQtZs8bG9kYvfLUFedUG7IfuOPdUXTIsqK0Qt13Dc
+GEk/qDSK7tRW3raczmqc38gYQeZNr6DX4TaL1mFPjyNpkLZe3t9ffY74MTijQjBA
+MA4GA1UdDwEB/wQEAwICBDAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQWBBRVe16e
+agLHMModiC5gUr2/Mzll1DAKBggqhkjOPQQDAwNoADBlAjEAozzJr8/tMHVgdJ91
+aFLsMhK2XOFFTKwKoAmS5JNJRs+8qgZ2a9nX/rBsIcobWkvTAjAjiUD6gXNbkVy2
+AkcvpsLze7angVcHRC8uu5IpKCMStdWD1sUmv5E9wCsKn+/etv0=
+-----END CERTIFICATE-----";
+
+const EC256_PEM: &str = "-----BEGIN CERTIFICATE-----
+MIIBkjCCARigAwIBAgIBAjAKBggqhkjOPQQDAzAZMRcwFQYDVQQDEw5uYXZpIHRl
+c3Qgcm9vdDAgFw0yNjExMjQxNTM2MDFaGA8yMTI2MTAzMTE2MzYwMVowFDESMBAG
+A1UEAxMJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEicc7CVX5
+1ZlO1lqIMjXh1G+N/otazay0OVF/M+/nsY67OwCuE0pWKvJyLi6rQiwC+W13Nk1F
+TRs74+L93/a2Y6NUMFIwEwYDVR0lBAwwCgYIKwYBBQUHAwEwHwYDVR0jBBgwFoAU
+VXtenmoCxzDKHYguYFK9vzM5ZdQwGgYDVR0RBBMwEYIJbG9jYWxob3N0hwR/AAAB
+MAoGCCqGSM49BAMDA2gAMGUCMQDcEysx+rwTCL1rDAVl3zfFbpwPSeXxqWYeta7l
++6BJ7x7V4kg2hgh/s7N1hWA4hl4CMGDjD4zHPpIu3ACTGN1g7Ud+Yc3m18SJSfv2
+ZGL+Ul7+RB0Tc5okD1dcAsvZkqo9wg==
+-----END CERTIFICATE-----";
+
+const EC256_KEY: &str = "-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgTd8dIIjuW5S4KY+M
+f0aL+xEx0DcnkK+7ws/gwsXfoLihRANCAASJxzsJVfnVmU7WWogyNeHUb43+i1rN
+rLQ5UX8z7+exjrs7AK4TSlYq8nIuLqtCLAL5bXc2TUVNGzvj4v3f9rZj
+-----END PRIVATE KEY-----";
