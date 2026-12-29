@@ -354,6 +354,91 @@ async fn resumption() {
     }
 }
 
+#[test]
+async fn long_certificate_chains() {
+    // The server's and the client's Certificate messages, and the ticket
+    // with the client's chain, are longer than a record.
+    let server_chain = format!("{}\n{}", EC256_PEM, format!("{}\n", ROOT).repeat(60));
+    let client_chain = format!("{}\n{}", CLIENT_EC_PEM, format!("{}\n", CLIENT_ROOT).repeat(60));
+    let ca = Certificate::from_pem(CLIENT_ROOT.as_bytes()).unwrap();
+    let mut ab = TlsAcceptor::builder(identity(server_chain.as_str(), EC256_KEY));
+    ab.client_auth(ClientAuth::RequireAndVerifyClientCert)
+        .add_client_ca(ca);
+    let port = server(ab.build().unwrap()).await;
+    for v in [Protocol::Tlsv13, Protocol::Tlsv12].iter() {
+        let mut b = TlsConnector::builder();
+        b.session_cache(4)
+            .max_protocol_version(Some(*v))
+            .identity(identity(client_chain.as_str(), CLIENT_EC_KEY));
+        let (r1, h1, n1) = fetch_resumed(&mut b, port).await;
+        assert!(!r1);
+        assert_eq!(h1, "localhost - client_ec".to_string());
+        assert!(n1 > 60);
+        let (r2, h2, _) = fetch_resumed(&mut b, port).await;
+        assert!(r2);
+        assert_eq!(h2, h1);
+    }
+}
+
+#[test]
+async fn long_rsa_keys_are_refused() {
+    let chain = [EC256_PEM, RSA_8200].join("\n");
+    let port = server(TlsAcceptor::new(identity(chain.as_str(), EC256_KEY)).unwrap()).await;
+    for v in [Protocol::Tlsv13, Protocol::Tlsv12].iter() {
+        let mut b = TlsConnector::builder();
+        b.max_protocol_version(Some(*v));
+        let e = fetch(&mut b, port, "localhost", 1).await.unwrap_err();
+        assert!(e.contains("larger than 8192 bits"), "{}", e);
+    }
+}
+
+#[test]
+async fn unverified_sessions_are_not_resumed_by_others() {
+    let port = server(TlsAcceptor::new(identity(EC256_PEM, EC256_KEY)).unwrap()).await;
+    for v in [Protocol::Tlsv13, Protocol::Tlsv12].iter() {
+        let mut b = TlsConnector::builder();
+        b.session_cache(4)
+            .max_protocol_version(Some(*v))
+            .disable_built_in_roots(true);
+        let connect = async |b: &TlsConnectorBuilder| {
+            let s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+            let mut tls = match b.build().unwrap().connect("localhost", s).await {
+                Ok(t) => t,
+                Err(e) => return Err(e.to_string()),
+            };
+            tls.write_all(b"1\n").await.unwrap();
+            let mut out: Vec<u8> = Vec::new();
+            tls.read_to_end(&mut out).await.unwrap();
+            Ok(tls.did_resume())
+        };
+        // One builder's connectors share the cache, not its clones.
+        b.danger_accept_invalid_certs(true);
+        assert_eq!(connect(&b).await, Ok(false));
+        assert_eq!(connect(&b).await, Ok(true));
+        assert_eq!(connect(&b.clone()).await, Ok(false));
+        b.danger_accept_invalid_certs(false);
+        assert!(connect(&b).await.unwrap_err().contains("unknown authority"));
+        b.add_root_certificate(root());
+        assert_eq!(connect(&b).await, Ok(false));
+        assert_eq!(connect(&b).await, Ok(true));
+    }
+}
+
+#[test]
+async fn sessions_of_failed_handshakes_are_dropped() {
+    let port = server(TlsAcceptor::new(identity(EC256_PEM, EC256_KEY)).unwrap()).await;
+    // (Closes every connection: a front end that cannot take the ticket.)
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let broken = l.local_addr().unwrap().port();
+    task::spawn(async move { while l.accept().await.is_ok() {} });
+    let mut b = TlsConnector::builder();
+    b.session_cache(4);
+    assert!(!fetch_resumed(&mut b, port).await.0);
+    assert!(fetch_resumed(&mut b, port).await.0);
+    assert!(fetch(&mut b, broken, "localhost", 1).await.is_err());
+    assert!(!fetch_resumed(&mut b, port).await.0);
+}
+
 // Copies TLS records from a to b; once stall == 1, the first record of
 // type 23 (application data) is sent 3 bytes first (stall -> 2), the
 // rest 300 ms later. With mark set, sets stall to 1 at the first record
@@ -652,3 +737,34 @@ WV0hnO2V19aPCGBX80toEADjhBnf8j3shi+b/mlER4i6AhtDtmjH5ajaTzLq9pJB
 OqikbANcwsbLGmZQQn5+9hY8ITEYa+KUdJUQmIGPeMToFujjav5d4EFZdD9kkwJm
 wUHdXAU6EUiN8DpXC2XhKG4=
 -----END PRIVATE KEY-----";
+
+// A certificate with an RSA key of 8200 bits, made with Go.
+const RSA_8200: &str = "-----BEGIN CERTIFICATE-----
+MIIE1zCCBH2gAwIBAgIBATAKBggqhkjOPQQDAjAOMQwwCgYDVQQDEwNiaWcwIBcN
+MjMxMTE0MjIxMzIwWhgPMjA5NjEwMDIwNzA2NDBaMA4xDDAKBgNVBAMTA2JpZzCC
+BCMwDQYJKoZIhvcNAQEBBQADggQQADCCBAsCggQCAIAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB
+AgMBAAEwCgYIKoZIzj0EAwIDSAAwRQIgZ8RZavSRHYTudMedKm9m3x20bJHaVZFC
+DOq2zIZNmX4CIQD/9uvepZ9v4txLM/KdlkNRdyWsWwqK4xOXyVYgsbVT5Q==
+-----END CERTIFICATE-----
+";

@@ -162,7 +162,7 @@ impl TestConfig {
 }
 
 #[cfg(not(test))]
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct TestConfig;
 
 #[cfg(not(test))]
@@ -389,7 +389,6 @@ pub enum Protocol {
 ///     .build()
 ///     .unwrap();
 /// ```
-#[derive(Clone)]
 pub struct TlsConnectorBuilder {
     roots: Vec<Certificate>,
     builtin_roots: bool,
@@ -402,6 +401,19 @@ pub struct TlsConnectorBuilder {
     test: TestConfig,
     identity: Option<Identity>,
     cache: Option<Arc<SessionCache>>,
+}
+
+impl Clone for TlsConnectorBuilder {
+    fn clone(&self) -> TlsConnectorBuilder {
+        // (A cache of its own: its settings may become others.)
+        TlsConnectorBuilder {
+            cache: self
+                .cache
+                .as_ref()
+                .map(|c| Arc::new(SessionCache::new(c.cap))),
+            ..self.share()
+        }
+    }
 }
 
 impl Debug for TlsConnectorBuilder {
@@ -422,11 +434,30 @@ impl Debug for TlsConnectorBuilder {
 }
 
 impl TlsConnectorBuilder {
+    // The same settings and the same session cache.
+    fn share(&self) -> TlsConnectorBuilder {
+        TlsConnectorBuilder {
+            roots: self.roots.clone(),
+            builtin_roots: self.builtin_roots,
+            invalid_certs: self.invalid_certs,
+            invalid_hostnames: self.invalid_hostnames,
+            sni: self.sni,
+            alpn: self.alpn.clone(),
+            min: self.min,
+            max: self.max,
+            test: self.test.clone(),
+            identity: self.identity.clone(),
+            cache: self.cache.clone(),
+        }
+    }
+
     /// Keeps up to `capacity` sessions (keyed by server name, LRU-evicted)
     /// from server tickets and resumes them, skipping certificate
     /// verification and signatures. Off by default because session tickets
-    /// allow servers to link a client's connections. Clones of the
-    /// connector share the cache.
+    /// allow servers to link a client's connections. The connectors this
+    /// builder makes, and their clones, share the cache; a clone of the
+    /// builder has its own. A session of a connection whose certificates
+    /// were not verified is not resumed by a connector that verifies them.
     pub fn session_cache(&mut self, capacity: usize) -> &mut TlsConnectorBuilder {
         self.cache = if capacity == 0 {
             None
@@ -568,7 +599,7 @@ impl TlsConnectorBuilder {
         }
         Ok(TlsConnector {
             inner: Arc::new(ConnectorInner {
-                b: self.clone(),
+                b: self.share(),
                 roots: pool,
                 v12,
                 v13,
@@ -643,9 +674,16 @@ impl TlsConnector {
             stream,
         };
         let mut hs = Handshake::new(self, domain);
+        let resuming = hs.resume.is_some();
         let r = hs.run(&mut s.conn, &mut s.stream).await;
         hs.rand.transfer_remaining(&mut s.conn.rand);
         if let Err(e) = r {
+            // (As Go: the session may be why, so the next one is without it.)
+            if resuming {
+                if let Some(cache) = &self.inner.b.cache {
+                    cache.remove(domain);
+                }
+            }
             // Tells the server why (as Go), if there is an alert for it.
             if e.alert != 0 {
                 let _ = s
@@ -1021,6 +1059,16 @@ const APPLICATION_DATA: u8 = 23;
 
 const MAX_PLAINTEXT: usize = 16384;
 
+// The records in a row that may bring no data (Go's maxUselessRecords).
+const MAX_USELESS_RECORDS: usize = 16;
+
+// The longest RSA key of a peer's certificate, in bytes (Go's maxRSAKeySize).
+const MAX_RSA_KEY_LEN: usize = 1024;
+
+// The longest ticket kept: it must fit the next ClientHello's extensions,
+// 65535 bytes together.
+const MAX_CLIENT_TICKET: usize = 48 * 1024;
+
 #[derive(Clone)]
 enum Cipher {
     Aes128(Aes128Gcm),
@@ -1147,6 +1195,11 @@ struct Conn {
     cache_key: String,
     /// Whether the handshake resumed a session.
     resumed: bool,
+    /// (Clients) whether the server's certificates were verified, now or
+    /// when the session resumed was made.
+    verified: bool,
+    /// The records in a row that brought no data.
+    useless: usize,
     // Sticky errors that end each direction.
     read_err: Option<(io::ErrorKind, String)>,
     write_err: Option<(io::ErrorKind, String)>,
@@ -1207,6 +1260,8 @@ impl Conn {
             cache: None,
             cache_key: String::new(),
             resumed: false,
+            verified: false,
+            useless: 0,
             read_err: None,
             write_err: None,
         }
@@ -1283,15 +1338,19 @@ impl Conn {
         rec
     }
 
-    // Writes one record asynchronously during the handshake (or fatal alert).
+    // Writes data in as many records as it needs, during the handshake (or a
+    // fatal alert).
     async fn write_record_async<S: AsyncWrite + Unpin>(
         &mut self,
         s: &mut S,
         kind: u8,
         data: &[u8],
     ) -> io::Result<()> {
-        let rec = self.encode_record(kind, data);
-        s.write_all(rec.as_slice()).await
+        for part in data.chunks(MAX_PLAINTEXT) {
+            let rec = self.encode_record(kind, part);
+            s.write_all(rec.as_slice()).await?;
+        }
+        Ok(())
     }
 
     // Decodes a complete TLS record (5-byte header + body). Returns Ok(None)
@@ -1305,6 +1364,7 @@ impl Conn {
         // (Middlebox compatibility: change_cipher_spec records are
         // dropped during the handshake.)
         if kind == CHANGE_CIPHER_SPEC {
+            self.useless_record()?;
             if body.len() != 1 || body[0] != 1 {
                 return Err(Error::new("tls: unexpected change_cipher_spec"));
             }
@@ -1466,18 +1526,40 @@ impl Conn {
         }
     }
 
-    // An alert record's error (close_notify is the end of the data).
-    fn alert(&mut self, body: &[u8]) -> Result<(), Error> {
+    // An alert record: whether it ends the data (close_notify), or its error.
+    // Warnings are skipped (as Go): before TLS 1.3 a server may send one for
+    // a name it does not know and go on. TLS 1.3 has none but user_canceled,
+    // which close_notify follows.
+    fn alert(&mut self, body: &[u8]) -> Result<bool, Error> {
         if body.len() != 2 {
             return Err(Error::new("tls: malformed alert"));
         }
         if body[1] == 0 {
             self.eof = true;
-            return Ok(());
+            return Ok(true);
+        }
+        let skip = if !self.v12 && self.read.cipher.is_some() {
+            body[1] == 90
+        } else {
+            body[0] == 1
+        };
+        if skip {
+            self.useless_record()?;
+            return Ok(false);
         }
         Err(Error::new(
             format!("remote error: tls: {}", alert_name(body[1])).as_str(),
         ))
+    }
+
+    // Counts a record (or message) that brought no data: a peer that sends
+    // nothing else only costs work, and answers no one reads.
+    fn useless_record(&mut self) -> Result<(), Error> {
+        self.useless += 1;
+        if self.useless > MAX_USELESS_RECORDS {
+            return Err(Error::with_alert("tls: too many records without data", 10));
+        }
+        Ok(())
     }
 
     // The next handshake message (type, whole message with its header).
@@ -1501,7 +1583,9 @@ impl Conn {
             }
             let (kind, body) = self.read_record_async(s).await?;
             if kind == ALERT {
-                self.alert(body.as_slice())?;
+                if !self.alert(body.as_slice())? {
+                    continue;
+                }
                 return Err(Error::new("tls: connection closed during the handshake"));
             }
             if kind != HANDSHAKE {
@@ -1509,6 +1593,11 @@ impl Conn {
             }
             if self.read.cipher.is_some() && body.is_empty() {
                 return Err(Error::new("tls: empty handshake record"));
+            }
+            if body.is_empty() {
+                self.useless_record()?;
+            } else {
+                self.useless = 0;
             }
             self.hs_buf.extend_from_slice(body.as_slice());
         }
@@ -1519,6 +1608,10 @@ impl Conn {
     // self.raw_out.
     fn handle_app_record(&mut self, kind: u8, body: Vec<u8>) -> Result<(), Error> {
         if kind == APPLICATION_DATA {
+            if body.is_empty() {
+                return self.useless_record();
+            }
+            self.useless = 0;
             self.app = body;
             self.app_pos = 0;
             return Ok(());
@@ -1542,6 +1635,9 @@ impl Conn {
             ));
         }
         // Post-handshake messages: tickets, key updates.
+        if body.is_empty() {
+            return Err(Error::new("tls: empty handshake record"));
+        }
         self.hs_buf.extend_from_slice(body.as_slice());
         while self.hs_buf.len() >= 4 {
             let n = ((self.hs_buf[1] as usize) << 16)
@@ -1555,6 +1651,7 @@ impl Conn {
             }
             let msg = self.hs_buf[..4 + n].to_vec();
             self.hs_buf = self.hs_buf[4 + n..].to_vec();
+            self.useless_record()?;
             if msg[0] == 24 {
                 // KeyUpdate: new read keys; answer a request.
                 if n != 1 || msg[4] > 1 {
@@ -1607,7 +1704,7 @@ impl Conn {
         if m.left() != 0 || ticket.is_empty() {
             return Err(Error::new("tls: invalid NewSessionTicket message"));
         }
-        if lifetime == 0 {
+        if lifetime == 0 || ticket.len() > MAX_CLIENT_TICKET {
             cache.remove(self.cache_key.as_str());
             return Ok(());
         }
@@ -1632,10 +1729,40 @@ impl Conn {
             received_ms: now_ms(),
             lifetime,
             certs: self.peer_certs.clone(),
+            verified: self.verified,
         };
         cache.put(self.cache_key.as_str(), sess);
         Ok(())
     }
+}
+
+// A certificate of the peer's chain. As Go, a long RSA key is refused: its
+// signature checks are slow, and the peer needs no trust to ask for them.
+fn peer_certificate(der: &[u8], what: &str) -> Result<Certificate, Error> {
+    let c = Certificate::from_der(der).map_err(|e: x509::Error| -> Error {
+        Error {
+            msg: format!("tls: failed to parse {}: {}", what, e),
+            cert: Some(e),
+            io: None,
+            eof: false,
+            alert: 42,
+            kind: io::ErrorKind::Other,
+        }
+    })?;
+    if let PublicKey::Rsa(k) = c.public_key() {
+        if k.size() > MAX_RSA_KEY_LEN {
+            return Err(Error::with_alert(
+                format!(
+                    "tls: {} contains an RSA key larger than {} bits",
+                    what,
+                    8 * MAX_RSA_KEY_LEN
+                )
+                    .as_str(),
+                42,
+            ));
+        }
+    }
+    Ok(c)
 }
 
 async fn read_full_async<S: AsyncRead + Unpin>(s: &mut S, buf: &mut [u8]) -> Result<(), Error> {
@@ -2092,6 +2219,27 @@ struct ClientSession {
     received_ms: u64,
     lifetime: u64,
     certs: Vec<Certificate>,
+    /// Whether the certificates were verified.
+    verified: bool,
+}
+
+impl ClientSession {
+    // Whether a connector may resume it now, for the server `domain` (Go's
+    // loadSession: the certificates stand for a verification, so they must
+    // still be ones the connector would accept).
+    fn usable(&self, b: &TlsConnectorBuilder, domain: &str) -> bool {
+        let now = now_ms();
+        if now >= self.received_ms + 1000 * self.lifetime {
+            return false;
+        }
+        if b.invalid_certs {
+            return true;
+        }
+        self.verified
+            && !self.certs.is_empty()
+            && (now / 1000) as i64 <= self.certs[0].not_after()
+            && (b.invalid_hostnames || self.certs[0].verify_hostname(server_name(domain)).is_ok())
+    }
 }
 
 // The sessions by server name, least recently used first.
@@ -2153,6 +2301,11 @@ impl SessionCache {
             }
         }
     }
+}
+
+// The name certificates are checked for: without the root's dot.
+fn server_name(domain: &str) -> &str {
+    domain.strip_suffix('.').unwrap_or(domain)
 }
 
 fn now_ms() -> u64 {
@@ -2350,7 +2503,7 @@ impl Handshake {
                         }
                     }
                 }
-                if offered && now_ms() < sess.received_ms + 1000 * sess.lifetime {
+                if offered && sess.usable(&c.inner.b, domain) {
                     h.resume = Some(sess);
                 } else {
                     cache.remove(domain);
@@ -2729,7 +2882,9 @@ impl Handshake {
         }
         if resumed {
             // No certificates: the session's stand.
-            conn.peer_certs = self.resume.as_ref().unwrap().certs.clone();
+            let sess = self.resume.as_ref().unwrap();
+            conn.peer_certs = sess.certs.clone();
+            conn.verified = sess.verified;
             conn.resumed = true;
             return self
                 .finish13(
@@ -2778,6 +2933,7 @@ impl Handshake {
         let certs = self.certificates(&msg)?;
         conn.peer_certs = certs.clone();
         self.verify_server(&certs)?;
+        conn.verified = !self.c.inner.b.invalid_certs;
         // CertificateVerify.
         let (t, cv) = conn.read_handshake_async(s).await?;
         if t != 15 {
@@ -3029,18 +3185,7 @@ impl Handshake {
         while list.left() > 0 {
             let der = list.vec24()?;
             list.vec16()?;
-            out.push(
-                Certificate::from_der(der.as_slice()).map_err(|e: x509::Error| -> Error {
-                    Error {
-                        msg: format!("tls: failed to parse certificate from server: {}", e),
-                        cert: Some(e),
-                        io: None,
-                        eof: false,
-                        alert: 42,
-                        kind: io::ErrorKind::Other,
-                    }
-                })?,
-            );
+            out.push(peer_certificate(der.as_slice(), "certificate from server")?);
         }
         if out.is_empty() {
             return Err(Error::new("tls: received empty certificates message"));
@@ -3056,12 +3201,7 @@ impl Handshake {
         let mut opts = VerifyOptions::default();
         opts.roots = self.c.inner.roots.clone();
         if !self.c.inner.b.invalid_hostnames {
-            let d = if self.domain.ends_with('.') {
-                &self.domain[..self.domain.len() - 1]
-            } else {
-                self.domain.as_str()
-            };
-            opts.dns_name = Some(d.to_string());
+            opts.dns_name = Some(server_name(self.domain.as_str()).to_string());
         }
         for i in 1..certs.len() {
             opts.intermediates.add_cert(certs[i].clone());
@@ -3436,18 +3576,7 @@ impl Handshake {
         let mut certs: Vec<Certificate> = Vec::new();
         while list.left() > 0 {
             let der = list.vec24()?;
-            certs.push(Certificate::from_der(der.as_slice()).map_err(
-                |e: x509::Error| -> Error {
-                    Error {
-                        msg: format!("tls: failed to parse certificate from server: {}", e),
-                        cert: Some(e),
-                        io: None,
-                        eof: false,
-                        alert: 42,
-                        kind: io::ErrorKind::Other,
-                    }
-                },
-            )?);
+            certs.push(peer_certificate(der.as_slice(), "certificate from server")?);
         }
         if certs.is_empty() {
             return Err(Error::with_alert(
@@ -3457,6 +3586,7 @@ impl Handshake {
         }
         conn.peer_certs = certs.clone();
         self.verify_server(&certs)?;
+        conn.verified = !self.c.inner.b.invalid_certs;
         let key = certs[0].public_key();
         let key_ok = match &key {
             PublicKey::Rsa(_) => !suite.ecdsa,
@@ -3684,6 +3814,7 @@ impl Handshake {
         }
         let master = sess.psk.clone();
         conn.peer_certs = sess.certs.clone();
+        conn.verified = sess.verified;
         let (client_half, server_half) = suite.halves(
             master.as_slice(),
             self.random.as_slice(),
@@ -3772,7 +3903,7 @@ impl Handshake {
             return Err(decode_error());
         }
         if let Some(cache) = &self.c.inner.b.cache {
-            if ticket.is_empty() {
+            if ticket.is_empty() || ticket.len() > MAX_CLIENT_TICKET {
                 return Ok(());
             }
             let lifetime = if hint == 0 || hint > TICKET_LIFETIME {
@@ -3792,6 +3923,7 @@ impl Handshake {
                     received_ms: now_ms(),
                     lifetime,
                     certs: conn.peer_certs.clone(),
+                    verified: conn.verified,
                 },
             );
         }
@@ -4458,6 +4590,13 @@ impl ServerHandshake {
                 certs: certs.to_vec(),
             },
         );
+        // (One too long to send, with a long client chain: an empty one,
+        // which is no ticket.)
+        let ticket = if ticket.len() > 0xffff {
+            Vec::new()
+        } else {
+            ticket
+        };
         let mut nst: Vec<u8> = [4].to_vec();
         push_be24(&mut nst, 4 + 2 + ticket.len());
         nst.extend_from_slice(&(TICKET_LIFETIME as u32).to_be_bytes());
@@ -4885,18 +5024,7 @@ impl ServerHandshake {
             while list.left() > 0 {
                 let der = list.vec24()?;
                 list.vec16()?;
-                certs.push(Certificate::from_der(der.as_slice()).map_err(
-                    |e: x509::Error| -> Error {
-                        Error {
-                            msg: format!("tls: failed to parse client certificate: {}", e),
-                            cert: Some(e),
-                            io: None,
-                            eof: false,
-                            alert: 42,
-                            kind: io::ErrorKind::Other,
-                        }
-                    },
-                )?);
+                certs.push(peer_certificate(der.as_slice(), "client certificate")?);
             }
             self.transcript.extend_from_slice(cm.as_slice());
             let given = !certs.is_empty();
@@ -4970,6 +5098,11 @@ impl ServerHandshake {
                 certs: conn.peer_certs.clone(),
             },
         );
+        // (One too long to send, with a long client chain: none.)
+        if ticket.len() > 0xffff {
+            s.flush().await.map_err(io_err)?;
+            return Ok(());
+        }
         let mut body: Vec<u8> = Vec::new();
         let left = (created + TICKET_LIFETIME).saturating_sub(now_ms() / 1000);
         body.extend_from_slice(&(left as u32).to_be_bytes());
@@ -5179,18 +5312,7 @@ impl ServerHandshake {
             let mut certs: Vec<Certificate> = Vec::new();
             while list.left() > 0 {
                 let der = list.vec24()?;
-                certs.push(Certificate::from_der(der.as_slice()).map_err(
-                    |e: x509::Error| -> Error {
-                        Error {
-                            msg: format!("tls: failed to parse client certificate: {}", e),
-                            cert: Some(e),
-                            io: None,
-                            eof: false,
-                            alert: 42,
-                            kind: io::ErrorKind::Other,
-                        }
-                    },
-                )?);
+                certs.push(peer_certificate(der.as_slice(), "client certificate")?);
             }
             self.transcript.extend_from_slice(cm.as_slice());
             if !certs.is_empty() {
@@ -5603,8 +5725,8 @@ mod tests {
     };
 
     use super::{
-        Certificate, ClientSession, Identity, Protocol, SessionCache, TlsAcceptor, TlsConnector,
-        TlsConnectorBuilder,
+        APPLICATION_DATA, Certificate, ClientSession, Conn, HANDSHAKE, Identity, Protocol,
+        SessionCache, TlsAcceptor, TlsConnector, TlsConnectorBuilder,
     };
 
     fn hex_decode(s: &str) -> Vec<u8> {
@@ -6193,6 +6315,7 @@ mod tests {
                 received_ms: 0,
                 lifetime: 3600,
                 certs: Vec::new(),
+                verified: true,
             }
         };
         let cache = SessionCache::new(2);
@@ -6207,6 +6330,43 @@ mod tests {
         assert_eq!(cache.get("c.example").unwrap().age_add, 3);
         cache.remove("a.example");
         assert!(cache.get("a.example").is_none());
+    }
+
+    #[test]
+    async fn warnings_before_tls13_are_skipped() {
+        // unrecognized_name, before the server's first record.
+        let connect = async |n: usize, level: u8| {
+            let mut input: Vec<u8> = Vec::new();
+            for _ in 0..n {
+                input.extend_from_slice(&[21, 3, 3, 0, 2, level, 112]);
+            }
+            input.extend_from_slice(hex_decode(TLS12_ECDSA_AES128[1]).as_slice());
+            TlsConnector::builder()
+                .danger_accept_invalid_certs(true)
+                .test_randomness(randomness())
+                .build()
+                .unwrap()
+                .connect("localhost", Pipe::new(input))
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+        connect(1, 1).await.unwrap();
+        assert!(connect(17, 1).await.unwrap_err().contains("without data"));
+        assert!(connect(1, 2).await.unwrap_err().contains("unrecognized name"));
+    }
+
+    #[test]
+    fn key_updates_without_data_are_limited() {
+        let mut c = Conn::new();
+        c.read = c.suite.half(&[1; 32]);
+        c.write = c.suite.half(&[2; 32]);
+        let update = [24u8, 0, 0, 1, 1];
+        for _ in 0..3 {
+            c.handle_app_record(HANDSHAKE, update.repeat(16)).unwrap();
+            c.handle_app_record(APPLICATION_DATA, vec![1]).unwrap();
+        }
+        assert!(c.handle_app_record(HANDSHAKE, update.repeat(17)).is_err());
     }
 
     #[test]
