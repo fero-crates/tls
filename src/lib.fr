@@ -2994,7 +2994,7 @@ impl Handshake {
             return Err(Error::with_alert("tls: invalid server finished hash", 51));
         }
         self.transcript.extend_from_slice(fin.as_slice());
-        if conn.hs_buf.len() != 0 {
+        if !conn.hs_buf.is_empty() {
             return Err(Error::new(
                 "tls: handshake data after the server's Finished in one record",
             ));
@@ -3172,7 +3172,7 @@ impl Handshake {
     fn certificates(&self, msg: &[u8]) -> Result<Vec<Certificate>, Error> {
         let mut m = Msg::new(&msg[4..]);
         let ctx = m.vec8()?;
-        if ctx.len() != 0 {
+        if !ctx.is_empty() {
             return Err(Error::new(
                 "tls: received certificate with a request context",
             ));
@@ -3779,7 +3779,7 @@ impl Handshake {
                 51,
             ));
         }
-        if conn.hs_buf.len() != 0 {
+        if !conn.hs_buf.is_empty() {
             return Err(Error::new(
                 "tls: handshake data after the server's Finished in one record",
             ));
@@ -3877,7 +3877,7 @@ impl Handshake {
             .await
             .map_err(io_err)?;
         s.flush().await.map_err(io_err)?;
-        if conn.hs_buf.len() != 0 {
+        if !conn.hs_buf.is_empty() {
             return Err(Error::new(
                 "tls: handshake data after the server's Finished in one record",
             ));
@@ -5010,7 +5010,7 @@ impl ServerHandshake {
                 ));
             }
             let mut m = Msg::new(&cm[4..]);
-            if m.vec8()?.len() != 0 {
+            if !m.vec8()?.is_empty() {
                 return Err(Error::with_alert(
                     "tls: client's Certificate has a context",
                     47,
@@ -5072,7 +5072,7 @@ impl ServerHandshake {
         if !constant_time_eq(&cf[4..], want.as_slice()) {
             return Err(Error::with_alert("tls: invalid client finished hash", 51));
         }
-        if conn.hs_buf.len() != 0 {
+        if !conn.hs_buf.is_empty() {
             return Err(Error::new(
                 "tls: handshake data after the client's Finished in one record",
             ));
@@ -5403,7 +5403,7 @@ impl ServerHandshake {
                 51,
             ));
         }
-        if conn.hs_buf.len() != 0 {
+        if !conn.hs_buf.is_empty() {
             return Err(Error::new(
                 "tls: handshake data after the client's Finished in one record",
             ));
@@ -5529,7 +5529,7 @@ impl ServerHandshake {
                 51,
             ));
         }
-        if conn.hs_buf.len() != 0 {
+        if !conn.hs_buf.is_empty() {
             return Err(Error::new(
                 "tls: handshake data after the client's Finished in one record",
             ));
